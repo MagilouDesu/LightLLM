@@ -2,7 +2,6 @@ import os
 import ctypes
 import ctypes.util
 import threading
-import re
 import torch
 from typing import Callable, Dict
 from lightllm.utils.dist_utils import get_current_device_id
@@ -11,15 +10,6 @@ from lightllm.utils.log_utils import init_logger
 from lightllm.utils.maca_utils import MACA_RUNTIME_VERSION_3_8, get_maca_runtime_version
 
 logger = init_logger(__name__)
-
-
-def maybe_patch_mc_host_register_gpu_free_check(mc) -> None:
-    version = get_maca_runtime_version(mc)
-    if version is not None and version >= MACA_RUNTIME_VERSION_3_8:
-        logger.info("skip mcHostRegister gpu-free check patch for MACA runtime version %s", version)
-        return
-
-    patch_mc_host_register_gpu_free_check()
 
 
 # 单次注册段长，单位 GB，默认 16。MACA 3.1.0.14 还会要求空闲显存大于这段长度，
@@ -186,8 +176,9 @@ def _metax_ops() -> HostRegisterOps:
 
         def __init__(self):
             root = os.getenv("MACA_PATH", "/opt/maca")
-            release = re.match(r"(\d+)\.(\d+)", str(getattr(torch.version, "maca", "")))
-            self.whole_region = release is not None and tuple(map(int, release.groups())) >= (3, 8)
+            mc = ctypes.CDLL(os.path.join(root, "lib/libmcruntime.so"))
+            version = get_maca_runtime_version(mc)
+            self.whole_region = version is not None and version >= MACA_RUNTIME_VERSION_3_8
             compatibility_library = os.path.join(root, "lib64/libsymbol_cu.so")
             if not os.path.isfile(compatibility_library):
                 compatibility_library = os.path.join(root, "lib/libsymbol_cu.so")
@@ -195,7 +186,6 @@ def _metax_ops() -> HostRegisterOps:
                 mc = ctypes.CDLL(compatibility_library)
                 prefix = "cuda"
             else:
-                mc = ctypes.CDLL(os.path.join(root, "lib/libmcruntime.so"))
                 prefix = "mc"
             self._register = getattr(mc, prefix + "HostRegister")
             self._register.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]
@@ -208,7 +198,7 @@ def _metax_ops() -> HostRegisterOps:
             self.device_id = get_current_device_id()
             torch.cuda.set_device(self.device_id)
             if not self.whole_region:
-                maybe_patch_mc_host_register_gpu_free_check(self.mc)
+                patch_mc_host_register_gpu_free_check()
 
         def registration_chunk_bytes(self, size: int) -> int:
             # MACA 3.8 maps a whole registration; splitting it can alias windows.
