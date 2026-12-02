@@ -62,6 +62,14 @@ including paged KV and cached prefixes. Decode uses the existing Triton path.
 Sliding-window and graph-captured prefill use the Triton implementation. Prefill
 metadata plans are scoped to one inference state and shared across its layers.
 
+The MLU590 port uses one warp for the paged Triton prefill kernel. Its validation
+notes report that requesting eight warps selected four and produced an incorrect
+shared-memory layout. With one warp and 128-by-128 tiles, the maximum absolute
+difference from the PyTorch reference was at most 0.004 in bf16. At batch size
+one and 478 prompt tokens, the port recorded 0.37 ms per layer for this kernel
+versus 0.64 ms for the PyTorch fallback. No warp-count timing sweep was recorded
+in those notes.
+
 The existing optional LLaVA vision optimizations remain available on MLU:
 
 - `LIGHTLLM_VIT_MLUGRAPH=0` disables vision graph caching.
