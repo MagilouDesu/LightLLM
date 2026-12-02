@@ -79,6 +79,7 @@ def patch_mc_host_register_gpu_free_check(soname: str = "libmcruntime.so") -> in
 
 
 class HostRegisterOps:
+
     def registration_chunk_bytes(self, size: int) -> int:
         # 在 CUDA 中分段注册后的设备地址仍然连续
         return 128 * 1024 * 1024
@@ -118,7 +119,9 @@ def get_host_register_worker() -> HostRegisterOps:
 
 @register_host_register_worker("cuda")
 def _cuda_ops() -> HostRegisterOps:
+
     class CudaHostRegisterOps(HostRegisterOps):
+
         def __init__(self):
             cuda = ctypes.CDLL("/usr/local/cuda/targets/x86_64-linux/lib/libcudart.so")
             cuda.cudaHostRegister.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]
@@ -143,7 +146,9 @@ def _cuda_ops() -> HostRegisterOps:
             res = self.cuda.cudaHostGetDevicePointer(ctypes.byref(device_ptr), host_ptr, 0)
             if res != 0:
                 raise Exception(f"cudaHostGetDevicePointer failed with error code {res}")
-            logger.info(f"cudaHostGetDevicePointer success, host_ptr={host_ptr.value}, device_ptr={device_ptr.value}")
+            logger.info(
+                f"cudaHostGetDevicePointer success, host_ptr={host_ptr.value}, device_ptr={device_ptr.value}"
+            )
             return device_ptr.value
 
     return CudaHostRegisterOps()
@@ -151,7 +156,9 @@ def _cuda_ops() -> HostRegisterOps:
 
 @register_host_register_worker("ascend")
 def _npu_ops() -> HostRegisterOps:
+
     class AscendHostRegisterOps(HostRegisterOps):
+
         def __init__(self):
             import acl
 
@@ -174,7 +181,9 @@ def _npu_ops() -> HostRegisterOps:
 
 @register_host_register_worker("maca")
 def _metax_ops() -> HostRegisterOps:
+
     class MacaHostRegisterOps(HostRegisterOps):
+
         def __init__(self):
             root = os.getenv("MACA_PATH", "/opt/maca")
             release = re.match(r"(\d+)\.(\d+)", str(getattr(torch.version, "maca", "")))
@@ -223,7 +232,9 @@ def _metax_ops() -> HostRegisterOps:
             res = self._get_pointer(ctypes.byref(device_ptr), host_ptr, 0)
             if res != 0:
                 raise Exception(f"mcHostGetDevicePointer failed with error code {res}")
-            logger.info(f"mcHostGetDevicePointer success, host_ptr={host_ptr.value}, device_ptr={device_ptr.value}")
+            logger.info(
+                f"mcHostGetDevicePointer success, host_ptr={host_ptr.value}, device_ptr={device_ptr.value}"
+            )
             return device_ptr.value
 
     return MacaHostRegisterOps()
@@ -231,7 +242,9 @@ def _metax_ops() -> HostRegisterOps:
 
 @register_host_register_worker("musa")
 def _musa_ops() -> HostRegisterOps:
+
     class MusaHostRegisterOps(HostRegisterOps):
+
         def __init__(self):
             import torch_musa  # noqa: F401
 
@@ -260,7 +273,9 @@ def _musa_ops() -> HostRegisterOps:
             res = self.musa.musaHostGetDevicePointer(ctypes.byref(device_ptr), host_ptr, 0)
             if res != 0:
                 raise Exception(f"musaHostGetDevicePointer failed with error code {res}")
-            logger.info(f"musaHostGetDevicePointer success, host_ptr={host_ptr.value}, device_ptr={device_ptr.value}")
+            logger.info(
+                f"musaHostGetDevicePointer success, host_ptr={host_ptr.value}, device_ptr={device_ptr.value}"
+            )
             return device_ptr.value
 
     return MusaHostRegisterOps()
@@ -268,6 +283,7 @@ def _musa_ops() -> HostRegisterOps:
 
 @register_host_register_worker("mlu")
 def _mlu_ops() -> HostRegisterOps:
+
     class _CnrtPointerAttributes(ctypes.Structure):
         _fields_ = [
             ("type", ctypes.c_int),
@@ -280,6 +296,7 @@ def _mlu_ops() -> HostRegisterOps:
         ]
 
     class MluHostRegisterOps(HostRegisterOps):
+
         def __init__(self):
             import torch_mlu  # noqa: F401
 
@@ -320,7 +337,9 @@ def _mlu_ops() -> HostRegisterOps:
             res = self.cnrt.cnrtPointerGetAttributes(ctypes.byref(attr), ctypes.c_void_p(shm_ptr))
             if res != 0 or not attr.devicePointer:
                 return shm_ptr
-            logger.info(f"cnrtPointerGetAttributes success, host_ptr={shm_ptr}, device_ptr={attr.devicePointer}")
+            logger.info(
+                f"cnrtPointerGetAttributes success, host_ptr={shm_ptr}, device_ptr={attr.devicePointer}"
+            )
             return attr.devicePointer
 
     return MluHostRegisterOps()

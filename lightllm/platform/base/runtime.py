@@ -92,7 +92,9 @@ class BackendRuntime(ABC):
             raise ValueError(f"Invalid device: {device}")
 
         if _device.type != self.device_type:
-            raise ValueError(f"Expected device type {self.device_type!r}, got {_device.type!r} ({_device})")
+            raise ValueError(
+                f"Expected device type {self.device_type!r}, got {_device.type!r} ({_device})"
+            )
         return _device
 
     @abstractmethod

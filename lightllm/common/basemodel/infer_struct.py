@@ -7,7 +7,7 @@ from lightllm.distributed import CustomProcessGroup
 from typing import Tuple, Any, Optional, List
 
 from lightllm.platform import get_backend
-from .triton_kernel.gen_prefill_params import gen_prefill_params
+from .triton_kernel.gen_prefill_params import gen_prefill_params 
 from .triton_kernel.gen_decode_params import gen_decode_params
 from .triton_kernel.multimodal_emb import mark_multimodal_obj
 from .batch_objs import ModelInput
@@ -148,8 +148,8 @@ class InferStateInfo:
             self.seq_len_manager.update(self.b1_cu_q_seq_len, self.b_kv_seq_len)
             self.b1_cu_q_seq_len_cpu, self.b_cu_kv_seq_len_cpu = self.seq_len_manager.get_tensor_slices()
         else:
-            self.b1_cu_q_seq_len_cpu = []
-            self.b_cu_kv_seq_len_cpu = []
+            self.b1_cu_q_seq_len_cpu = [] 
+            self.b_cu_kv_seq_len_cpu = [] 
 
     def init_att_state(self):
         if self.is_prefill:

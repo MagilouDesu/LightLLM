@@ -28,7 +28,7 @@ class AscendRuntime(BackendRuntime):
 
     def device_count(self) -> int:
         return torch.npu.device_count()
-
+    
     def is_available(self) -> bool:
         return torch.npu.is_available()
 

@@ -437,7 +437,8 @@ def get_vocab_size(model_path: str):
         vocab_size = _get_vocab_size_from_tokenizer(model_path)
         if vocab_size is not None:
             logger.warning(
-                f"vocab_size missing in config.json for {model_path}, " f"using tokenizer vocab_size={vocab_size}"
+                f"vocab_size missing in config.json for {model_path}, "
+                f"using tokenizer vocab_size={vocab_size}"
             )
             return vocab_size
     except Exception as e:

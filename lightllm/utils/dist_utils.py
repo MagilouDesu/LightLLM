@@ -168,7 +168,6 @@ def init_distributed_env(kvargs):
         device_id=device_id,
     )
 
-
 def set_global_rank(global_rank: int):
     set_environ("LIGHTLLM_GLOBAL_RANK", global_rank)
 

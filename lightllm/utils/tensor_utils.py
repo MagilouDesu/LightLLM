@@ -51,7 +51,9 @@ def tensor_to_no_ref_tensor(origin_tensor: torch.Tensor) -> torch.Tensor:
 
         return _weak_ref_tensor(origin_tensor)
     # CoreX reports device type cuda, so the platform flag is checked once and cached.
-    if origin_tensor.device.type in ("musa", "mlu") or (origin_tensor.device.type == "cuda" and is_corex()):
+    if origin_tensor.device.type in ("musa", "mlu") or (
+        origin_tensor.device.type == "cuda" and is_corex()
+    ):
         return _musa_no_ref_tensor(origin_tensor)
     device_ptr = origin_tensor.data_ptr()
     nbytes = origin_tensor.numel() * origin_tensor.element_size()

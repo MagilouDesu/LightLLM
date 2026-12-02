@@ -141,7 +141,10 @@ class LinearAttCacheConfig:
             assert self.full_att_head_dim % group == 0
             per_token = (
                 2 * self.full_att_all_num_kv_heads * self.full_att_head_dim
-                + 2 * self.full_att_all_num_kv_heads * (self.full_att_head_dim // group) * self.full_att_dtype.itemsize
+                + 2
+                * self.full_att_all_num_kv_heads
+                * (self.full_att_head_dim // group)
+                * self.full_att_dtype.itemsize
             )
         else:
             per_token = 2 * self.full_att_all_num_kv_heads * self.full_att_head_dim * self.full_att_dtype.itemsize
