@@ -46,6 +46,9 @@ def configure(command, profile):
         set_value("--llm_prefill_att_backend", "sdpa")
         set_value("--llm_decode_att_backend", "triton")
         if profile == "performance":
+            if value("--model_name") == "llava-hf/llava-1.5-7b-hf":
+                extra["LIGHTLLM_MLU_SHORT_MHA"] = "1"
+                set_value("--graph_max_len_in_batch", 1024)
             if "--enable_prefill_cudagraph" not in args:
                 args.append("--enable_prefill_cudagraph")
             set_value("--chunked_prefill_size", min(4096, int(value("--batch_max_tokens", 4096))))

@@ -1,4 +1,5 @@
 """MLU prefill attention using the native SDPA implementation."""
+import os
 from dataclasses import dataclass
 
 import torch
@@ -16,9 +17,10 @@ class PrefillPlan:
     kv_indices: torch.Tensor | None
     kv_slice: tuple[int, int] | None
     padded_query: torch.Tensor | None = None
+    is_padding: bool = False
 
 
-def build_prefill_plan(req_indices, query_starts, sequence_lengths, prefix_lengths, req_to_tokens):
+def build_prefill_plan(req_indices, query_starts, sequence_lengths, prefix_lengths, req_to_tokens, *, hold_id=None):
     count = sequence_lengths.numel()
     if not count:
         return []
@@ -32,6 +34,9 @@ def build_prefill_plan(req_indices, query_starts, sequence_lengths, prefix_lengt
         if not 0 <= prefix <= full_length:
             raise ValueError("Cached prefix must be within the sequence")
         if full_length == prefix:
+            continue
+        if hold_id is not None and packed[index] == hold_id:
+            plans.append(PrefillPlan(packed[count + index], full_length - prefix, prefix, None, None, is_padding=True))
             continue
         locations = rows[index][:full_length]
         contiguous = all(value == locations[0] + offset for offset, value in enumerate(locations))
@@ -47,25 +52,46 @@ def build_prefill_plan(req_indices, query_starts, sequence_lengths, prefix_lengt
     return plans
 
 
-def paged_prefill_sdpa(query, key, value, output, plans):
+def paged_prefill_sdpa(query, key, value, output, plans, *, flash=None):
     """Apply global causal positions, including cached prefixes and paged KV."""
     query_heads, kv_heads = query.shape[1], key.shape[1]
     if query_heads % kv_heads:
         raise ValueError("Query head count must be divisible by KV head count")
     for plan in plans:
+        start, length, prefix = plan.query_start, plan.query_length, plan.prefix_length
+        if plan.is_padding:
+            # Reserved graph padding has no output request or reusable KV slots.
+            output[start : start + length].zero_()
+            continue
         if plan.kv_slice is not None:
             lo, hi = plan.kv_slice
             current_key, current_value = key[lo:hi], value[lo:hi]
         else:
             current_key = key.index_select(0, plan.kv_indices)
             current_value = value.index_select(0, plan.kv_indices)
+        if flash is not None:
+            # Native BSHD uses bottom-right causal alignment for a cached prefix.
+            flash(
+                query[start : start + length].unsqueeze(0),
+                current_key.unsqueeze(0),
+                current_value.unsqueeze(0),
+                output[start : start + length].unsqueeze(0),
+                None,
+                None,
+                None,
+                None,
+                length,
+                prefix + length,
+                query.shape[-1] ** -0.5,
+                True,
+            )
+            continue
         current_key = current_key.transpose(0, 1).unsqueeze(0)
         current_value = current_value.transpose(0, 1).unsqueeze(0)
         if query_heads != kv_heads:
             groups = query_heads // kv_heads
             current_key = current_key.repeat_interleave(groups, dim=1)
             current_value = current_value.repeat_interleave(groups, dim=1)
-        start, length, prefix = plan.query_start, plan.query_length, plan.prefix_length
         current_query = query[start : start + length].transpose(0, 1).unsqueeze(0)
         if prefix:
             shape = (1, query_heads, prefix + length, query.shape[2])
@@ -95,6 +121,17 @@ class MluSdpaPrefillState(TritonPrefillAttState):
         if self.infer_state.is_cuda_graph or att_control.use_sliding_window:
             return super()._nomarl_prefill_att(q, k, v, att_control, alloc_func)
         state = self.infer_state
+        flash = None
+        if (
+            os.getenv("LIGHTLLM_MLU_SHORT_MHA") == "1"
+            and q.device.type == "mlu"
+            and q.dtype == k.dtype == v.dtype == torch.float16
+            and q.shape[1:] == k.shape[1:] == v.shape[1:] == (32, 128)
+            and state.max_kv_seq_len <= 1024
+        ):
+            import torch_mlu_ops
+
+            flash = getattr(torch_mlu_ops, "flash_attention", None)
         plans = getattr(state, "_mlu_sdpa_prefill_plan", None)
         if plans is None:
             plans = build_prefill_plan(
@@ -103,8 +140,9 @@ class MluSdpaPrefillState(TritonPrefillAttState):
                 state.b_seq_len,
                 state.b_ready_cache_len,
                 state.req_manager.req_to_token_indexs,
+                hold_id=state.req_manager.HOLD_REQUEST_ID if flash is not None else None,
             )
             state._mlu_sdpa_prefill_plan = plans
         output = alloc_func(q.shape, q.dtype, device=q.device)
-        paged_prefill_sdpa(q, k, v, output, plans)
+        paged_prefill_sdpa(q, k, v, output, plans, flash=flash)
         return output

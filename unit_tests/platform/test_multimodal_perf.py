@@ -108,3 +108,7 @@ def test_all_launch_profiles(platform, model):
         assert ("LIGHTLLM_PLATFORM_PERF=0" in out) == (platform == "ascend" or expected == "baseline")
         assert ("PAGE_SIZE=128" in out) == (platform == "ascend")
         assert ("--linear_att_cache_size 1" in out) == (model != "llava")
+        short_mha = platform == "mlu" and model == "llava" and profile == "performance"
+        assert ("--graph_max_len_in_batch 1024" in out) == short_mha
+        assert ("LIGHTLLM_MLU_SHORT_MHA=1" in out) == short_mha
+        assert "--max_req_total_len 4096" in out

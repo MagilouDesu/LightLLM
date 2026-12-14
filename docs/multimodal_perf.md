@@ -38,6 +38,28 @@ uses the query layout so that the captured region needs no host reads.
 If graph capture fails, keep the failure record and select a narrower profile
 explicitly. Confirm graph capture and selected attention backends in the log.
 
+## MLU LLaVA short-context attention
+
+The performance profile sets `LIGHTLLM_MLU_SHORT_MHA=1` and limits decode
+graph replay to 1024 KV tokens. Longer requests retain the 4096-token request
+limit and use the existing eager path. The optimization targets FP16 MHA with
+32 heads and head dimension 128. The first stage processes each 256-token
+partition in one tile instead of sixteen. The second stage uses one warp.
+The decode profile retains the standard tile and graph settings.
+
+For prefill with at most 1024 KV tokens per request, the same opt-in
+profile runs the installed torch_mlu_ops flash_attention on dense BSHD
+views. It gathers noncontiguous KV pages first, keeps cached prefixes in
+the KV sequence and excludes the reserved graph-padding request. Without
+the native operation the existing SDPA path remains active.
+
+On MLU590, a four-request graph replay check with KV lengths 710, 687, 720
+and 761 took 671 microseconds per attention call with the original settings,
+620 with only the smaller graph, and 206 with the smaller graph and new kernel
+settings. These timings cover the attention operator alone. Run
+`unit_tests/platform/test_mlu_short_mha.py` on an idle MLU to check changed
+page mappings and boundary lengths against an FP32 reference.
+
 ## Memory and dispatch
 
 The default total token budget is 8192, with a 4096-token request limit,
