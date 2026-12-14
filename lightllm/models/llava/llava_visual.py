@@ -1,3 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import BoundedSemaphore
+
 import torch
 import torch.nn.functional as F
 import json
@@ -180,6 +183,45 @@ class LlavaVisionModel(VisualDeviceMixin):
         std = np.asarray(processor.image_std, dtype=np.float32).reshape(3, 1, 1)
         return torch.from_numpy((pixels - mean) / std)
 
+    @staticmethod
+    def _read_rgb(uuid):
+        data = read_shm(get_shm_name_data(uuid))
+        with Image.open(BytesIO(data)) as image:
+            return image.convert("RGB")
+
+    def enable_prefetch(self):
+        # Keep both running jobs and completed tensors bounded until encode consumes them.
+        self._slots = BoundedSemaphore(4)
+        self._workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="llava-cpu")
+
+    def _prepare_cpu(self, uuid):
+        pixels = self._preprocess_image(self._read_rgb(uuid))
+        return pixels.unsqueeze(0).contiguous().half()
+
+    def prefetch_image(self, image):
+        if not self._slots.acquire(blocking=False):
+            return
+        try:
+            image._llava_pixels = self._workers.submit(self._prepare_cpu, image.uuid)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def _pixels(self, image):
+        pending = getattr(image, "_llava_pixels", None)
+        if pending is not None:
+            del image._llava_pixels
+            try:
+                return pending.result()
+            finally:
+                self._slots.release()
+
+        rgb = self._read_rgb(image.uuid)
+        default_fast = "1" if self.infer_device.type == "mlu" else "0"
+        if os.getenv("LIGHTLLM_LLAVA_FAST_PREPROCESS", default_fast) == "1":
+            return self._preprocess_image(rgb).unsqueeze(0)
+        return self.image_processor.preprocess(rgb, return_tensors="pt")["pixel_values"]
+
     def encode(self, images: List[ImageItem]):
         img_tensors = []
         uuids = []
@@ -187,14 +229,7 @@ class LlavaVisionModel(VisualDeviceMixin):
         for i, img in enumerate(images):
             if isinstance(img, ImageItem):
                 uuids.append(img.uuid)
-                image_data = read_shm(get_shm_name_data(img.uuid))
-                image_data = Image.open(BytesIO(image_data)).convert("RGB")
-                default_fast = "1" if self.infer_device.type == "mlu" else "0"
-                if os.getenv("LIGHTLLM_LLAVA_FAST_PREPROCESS", default_fast) == "1":
-                    t = self._preprocess_image(image_data).unsqueeze(0)
-                else:
-                    t = self.image_processor.preprocess(image_data, return_tensors="pt")["pixel_values"]
-                img_tensors.append(t)
+                img_tensors.append(self._pixels(img))
             else:
                 raise Exception("Unsupported input types: {} for {}".format(type(img), img))
 

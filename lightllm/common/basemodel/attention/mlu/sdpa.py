@@ -52,6 +52,23 @@ def build_prefill_plan(req_indices, query_starts, sequence_lengths, prefix_lengt
     return plans
 
 
+def _gather_kv(key, value, indices):
+    """Gather token rows once when K and V are adjacent halves of one cache."""
+    rows, heads, dim = key.shape
+    if (
+        value.shape == key.shape
+        and value.dtype == key.dtype
+        and value.device == key.device
+        and key.stride() == value.stride() == (2 * heads * dim, dim, 1)
+        and value.storage_offset() == key.storage_offset() + heads * dim
+        and key.untyped_storage().data_ptr() == value.untyped_storage().data_ptr()
+    ):
+        # Keep the current layer's storage offset. The two slices cover each row exactly.
+        packed = key.as_strided((rows, 2 * heads, dim), key.stride())
+        return packed.index_select(0, indices).chunk(2, dim=1)
+    return key.index_select(0, indices), value.index_select(0, indices)
+
+
 def paged_prefill_sdpa(query, key, value, output, plans, *, flash=None):
     """Apply global causal positions, including cached prefixes and paged KV."""
     query_heads, kv_heads = query.shape[1], key.shape[1]
@@ -66,6 +83,8 @@ def paged_prefill_sdpa(query, key, value, output, plans, *, flash=None):
         if plan.kv_slice is not None:
             lo, hi = plan.kv_slice
             current_key, current_value = key[lo:hi], value[lo:hi]
+        elif flash is not None:
+            current_key, current_value = _gather_kv(key, value, plan.kv_indices)
         else:
             current_key = key.index_select(0, plan.kv_indices)
             current_value = value.index_select(0, plan.kv_indices)

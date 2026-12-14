@@ -190,6 +190,8 @@ class VisualModelRpcServer(rpyc.Service):
             for i in range(len(images)):
                 images[i].event = ref_event_list[i]
                 images[i].start_time = time.time()
+                if self._prefetch is not None:
+                    self._prefetch(images[i])
                 self.infer_queue.put(images[i])
 
         except BaseException as e:
@@ -208,6 +210,18 @@ class VisualModelRpcServer(rpyc.Service):
 
         # 异步队列, 用于接受任务
         self.infer_queue = queue.Queue()
+        self._prefetch = None
+        if (
+            isinstance(self.model, LlavaVisionModel)
+            and self.vit_tp == 1
+            and self.infer_max_batch_size == 1
+            and self.args.run_mode == "normal"
+            and get_backend().name == "mlu"
+            and os.getenv("LIGHTLLM_MLU_VISION_PIPELINE") == "1"
+            and os.getenv("LIGHTLLM_LLAVA_FAST_PREPROCESS", "1") == "1"
+        ):
+            self.model.enable_prefetch()
+            self._prefetch = self.model.prefetch_image
         # 将计算得到的结果放入 afs 或者 embed cache 的 queue
         self.store_queue = queue.Queue()
 

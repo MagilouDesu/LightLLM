@@ -111,4 +111,5 @@ def test_all_launch_profiles(platform, model):
         short_mha = platform == "mlu" and model == "llava" and profile == "performance"
         assert ("--graph_max_len_in_batch 1024" in out) == short_mha
         assert ("LIGHTLLM_MLU_SHORT_MHA=1" in out) == short_mha
+        assert ("LIGHTLLM_MLU_VISION_PIPELINE=1" in out) == short_mha
         assert "--max_req_total_len 4096" in out

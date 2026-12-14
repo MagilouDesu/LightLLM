@@ -47,11 +47,24 @@ limit and use the existing eager path. The optimization targets FP16 MHA with
 partition in one tile instead of sixteen. The second stage uses one warp.
 The decode profile retains the standard tile and graph settings.
 
+With batch size one the performance profile also sets
+`LIGHTLLM_MLU_VISION_PIPELINE=1`. In normal single-rank vision serving,
+two CPU workers prepare up to four LLaVA images ahead of the device.
+The inference thread consumes the original queue in order. Requests
+beyond the limit use inline preprocessing. Disabling the fast CLIP
+processor with `LIGHTLLM_LLAVA_FAST_PREPROCESS=0` disables prefetch.
+
 For prefill with at most 1024 KV tokens per request, the same opt-in
 profile runs the installed torch_mlu_ops flash_attention on dense BSHD
 views. It gathers noncontiguous KV pages first, keeps cached prefixes in
 the KV sequence and excludes the reserved graph-padding request. Without
 the native operation the existing SDPA path remains active.
+
+For nonconsecutive token locations, the native short-context path gathers
+K and V in a single operation when they occupy adjacent halves of each
+cache row. It checks the shared storage, offsets and strides first. Other
+layouts retain separate gathers. Consecutive token locations still use
+slices. This requires no cache format change or additional launch flag.
 
 On MLU590, a four-request graph replay check with KV lengths 710, 687, 720
 and 761 took 671 microseconds per attention call with the original settings,

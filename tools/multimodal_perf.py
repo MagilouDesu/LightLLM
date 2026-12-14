@@ -48,6 +48,8 @@ def configure(command, profile):
         if profile == "performance":
             if value("--model_name") == "llava-hf/llava-1.5-7b-hf":
                 extra["LIGHTLLM_MLU_SHORT_MHA"] = "1"
+                if value("--visual_infer_batch_size", "1") == "1":
+                    extra["LIGHTLLM_MLU_VISION_PIPELINE"] = "1"
                 set_value("--graph_max_len_in_batch", 1024)
             if "--enable_prefill_cudagraph" not in args:
                 args.append("--enable_prefill_cudagraph")
