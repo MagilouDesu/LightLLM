@@ -1,9 +1,15 @@
+import os
+
 import torch
 
 from lightllm.platform.runtime.cuda import CudaRuntime
 
 
 class MacaRuntime(CudaRuntime):
+    fuse_decode_params = os.getenv("LIGHTLLM_PLATFORM_PERF") == "1"
+    fast_greedy = fuse_decode_params
+    pin_decode_metadata = fuse_decode_params
+
     def copy_tensors(self, destinations: list[torch.Tensor], sources: list[torch.Tensor]) -> None:
         """Batch graph-input copies to reduce MACA host launch overhead."""
         if len(destinations) != len(sources):

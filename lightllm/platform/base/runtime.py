@@ -5,6 +5,10 @@ from typing import Any, Optional, ContextManager, Tuple, Union
 
 
 class BackendRuntime(ABC):
+    fuse_decode_params = False
+    fast_greedy = False
+    pin_decode_metadata = False
+
     def copy_tensors(self, destinations: list[torch.Tensor], sources: list[torch.Tensor]) -> None:
         """Refresh graph inputs while preserving each tensor's storage."""
         if len(destinations) != len(sources):

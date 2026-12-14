@@ -33,6 +33,7 @@ from safetensors import safe_open
 from transformers.activations import ACT2FN
 
 from lightllm.models.visual_utils import VisualDeviceMixin
+from lightllm.models.vision_graph import VisionGraphRunner
 from lightllm.server.embed_cache.utils import read_shm, get_shm_name_data
 from lightllm.server.multimodal_params import ImageItem
 from lightllm.server.visualserver import get_vit_attn_backend
@@ -79,12 +80,13 @@ class MiniCPMV4_6VisionEmbeddings(nn.Module):
             pos_ids.append((bucket_h[:, None] * side + bucket_w).flatten())
         return torch.cat(pos_ids).to(self.position_embedding.weight.device)
 
-    def forward(self, pixel_values: torch.Tensor, target_sizes: torch.Tensor) -> torch.Tensor:
+    def forward(self, pixel_values: torch.Tensor, target_sizes: torch.Tensor, pos_ids=None) -> torch.Tensor:
         # pixel_values: [1, 3, patch_size, sum(h*w)*patch_size]（NaViT 打包）
         # 返回 [sum(h*w), D]，后续所有模块内部都不带 batch 维
         patch_embeds = self.patch_embedding(pixel_values)
         embeddings = patch_embeds.flatten(2).transpose(1, 2)
-        pos_ids = self.nearest_position_ids(target_sizes)
+        if pos_ids is None:
+            pos_ids = self.nearest_position_ids(target_sizes)
         embeddings = embeddings + self.position_embedding(pos_ids).unsqueeze(0)
         return embeddings[0]
 
@@ -118,8 +120,19 @@ class MiniCPMV4_6VisionAttention(nn.Module):
         k = self.k_proj(hidden_states).view(seq_length, self.num_heads, self.head_dim)
         v = self.v_proj(hidden_states).view(seq_length, self.num_heads, self.head_dim)
 
-        attn_output = torch.empty_like(q)
-        get_vit_attn_backend()(q.contiguous(), k.contiguous(), v.contiguous(), attn_output, cu_seqlens, max_seqlen)
+        if (
+            q.device.type == "mlu"
+            and cu_seqlens.device.type == "cpu"
+            and seq_length == max_seqlen * (cu_seqlens.numel() - 1)
+        ):
+            # Graph SDPA with equal-length windows: batch the windows without cross-window attention.
+            def windows(x):
+                return x.reshape(-1, max_seqlen, self.num_heads, self.head_dim).transpose(1, 2)
+
+            attn_output = F.scaled_dot_product_attention(windows(q), windows(k), windows(v)).transpose(1, 2)
+        else:
+            attn_output = torch.empty_like(q)
+            get_vit_attn_backend()(q.contiguous(), k.contiguous(), v.contiguous(), attn_output, cu_seqlens, max_seqlen)
         attn_output = attn_output.reshape(seq_length, self.dim)
         return self.out_proj(attn_output)
 
@@ -191,10 +204,11 @@ class MiniCPMV4_6ViTWindowAttentionMerger(nn.Module):
             offset += height * width
         return torch.cat(indices) if indices else torch.empty(0, device=device, dtype=torch.long)
 
-    def forward(self, hidden_states: torch.Tensor, target_sizes: torch.Tensor):
+    def forward(self, hidden_states: torch.Tensor, target_sizes: torch.Tensor, window_index=None):
         # hidden_states: [T, D]
         window_h, window_w = self.window_kernel_size
-        window_index = self.build_window_index(target_sizes)
+        if window_index is None:
+            window_index = self.build_window_index(target_sizes)
         num_tokens = hidden_states.shape[0]
 
         gathered = hidden_states.index_select(0, window_index)
@@ -204,7 +218,7 @@ class MiniCPMV4_6ViTWindowAttentionMerger(nn.Module):
             num_tokens + 1,
             window_h * window_w,
             dtype=torch.int32,
-            device=hidden_states.device,
+            device=target_sizes.device,
         )
         attn_out = self.self_attn(gathered, cu_seqlens=cu_seqlens, max_seqlen=window_h * window_w)
         attn_full = torch.empty_like(attn_out).index_copy(0, window_index, attn_out)
@@ -261,14 +275,15 @@ class MiniCPMV4_6VisionTower(nn.Module):
         cu_seqlens = F.pad(torch.cumsum(lengths, dim=0, dtype=torch.int32).to(device), (1, 0), value=0)
         return cu_seqlens
 
-    def forward(self, pixel_values: torch.Tensor, target_sizes: torch.Tensor):
+    def forward(self, pixel_values: torch.Tensor, target_sizes: torch.Tensor, pos_ids=None, window_index=None):
         """返回 (last_hidden_state[N, D], 下采样后的 target_sizes)。
 
         第二个返回值即 `MiniCPMV4_6Merger` 期望的 target_sizes（16x 模式下为
         原 target_sizes // 2），调用方不需要再除。
         """
-        hidden_states = self.embeddings(pixel_values, target_sizes)
-        device = hidden_states.device
+        hidden_states = self.embeddings(pixel_values, target_sizes, pos_ids)
+        # Graph mode keeps shape metadata on the host for SDPA and the segment loops.
+        device = target_sizes.device if pos_ids is not None else hidden_states.device
 
         cu_seqlens = self._segment_cu_seqlens(target_sizes, device)
         max_seqlens = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
@@ -277,7 +292,7 @@ class MiniCPMV4_6VisionTower(nn.Module):
         for layer_index, layer in enumerate(self.encoder.layers):
             hidden_states = layer(hidden_states, cu_seqlens=cu_seqlens, max_seqlen=max_seqlens)
             if layer_index == insert_layer_id:
-                hidden_states = self.vit_merger(hidden_states, target_sizes)
+                hidden_states = self.vit_merger(hidden_states, target_sizes, window_index)
                 # 与 HF get_downsampled_inputs 一致：段长 4 倍下采样后重算 cu_seqlens
                 target_sizes = target_sizes // 2
                 cu_seqlens = self._segment_cu_seqlens(target_sizes, device)
@@ -356,6 +371,8 @@ class MiniCPMV4_6VisionModel(VisualDeviceMixin, nn.Module):
         )
         self.merger = MiniCPMV4_6MergerMLP(hidden_size, text_hidden_size)
         self._init_datatype()
+        self._vit_runners = {}
+        self._vit_failed = set()
 
     def _init_datatype(self):
         if isinstance(self.data_type, torch.dtype):
@@ -371,6 +388,8 @@ class MiniCPMV4_6VisionModel(VisualDeviceMixin, nn.Module):
         return
 
     def load_model(self, weight_dir):
+        self._vit_runners.clear()
+        self._vit_failed.clear()
         from transformers import AutoProcessor
 
         # checkpoint 为 bf16，先把参数张量转成目标 dtype，load_state_dict 才不会被转回 fp32
@@ -394,6 +413,37 @@ class MiniCPMV4_6VisionModel(VisualDeviceMixin, nn.Module):
             raise RuntimeError(f"unexpected vision weights: {unexpected[:8]} (total {len(unexpected)})")
         logger.info(f"MiniCPM-V-4.6 vision tower loaded, {len(weight_dict)} tensors from {weight_dir}")
         return
+
+    def _graph_forward(self, pixels, sizes):
+        from lightllm.common.basemodel.attention_vit.sdpa.fp import SdpaVitAttBackend
+
+        if get_vit_attn_backend() is not SdpaVitAttBackend._vit_att_fwd:
+            return None
+        # Equal patch counts can represent different segment and window layouts.
+        key = (pixels.device, pixels.dtype, tuple(pixels.shape), tuple(map(tuple, sizes.tolist())))
+        runner = self._vit_runners.get(key)
+        if runner is None:
+            capacity = int(os.getenv("LIGHTLLM_VIT_MLUGRAPH_CACHE", "4"))
+            if key in self._vit_failed or len(self._vit_runners) + len(self._vit_failed) >= capacity:
+                return None
+            pos_ids = self.vision_tower.embeddings.nearest_position_ids(sizes)
+            index = None
+            if self.use_vit_merger:
+                index = self.vision_tower.vit_merger.build_window_index(sizes).to(pixels.device)
+
+            def forward(x):
+                hidden, output_sizes = self.vision_tower(x, sizes, pos_ids, index)
+                return self.merger(hidden, output_sizes)
+
+            try:
+                runner = VisionGraphRunner(forward, pixels, constants=(pos_ids, index))
+            except RuntimeError as exc:
+                logger.warning("MiniCPM visual graph capture failed, falling back to eager: %s", exc)
+                self._vit_failed.add(key)
+                return None
+            self._vit_runners[key] = runner
+        # The visual server may still be consuming this result on the next replay.
+        return runner.run(pixels).clone()
 
     @torch.no_grad()
     def encode(self, images: List[ImageItem]):
@@ -425,13 +475,17 @@ class MiniCPMV4_6VisionModel(VisualDeviceMixin, nn.Module):
         if len(pixel_values_list) == 0:
             return None
 
-        pixel_values, target_sizes = self.move_to_infer_device(
-            torch.cat(pixel_values_list, dim=-1),
-            torch.cat(target_sizes_list, dim=0),
-            dtype=(self.data_type, None),
-        )
-
-        hidden_states, target_sizes = self.vision_tower(pixel_values, target_sizes)
-        all_img_embeds = self.merger(hidden_states, target_sizes)
+        pixel_values = self.move_to_infer_device(torch.cat(pixel_values_list, dim=-1), dtype=self.data_type)
+        target_sizes = torch.cat(target_sizes_list, dim=0)
+        all_img_embeds = None
+        if (
+            pixel_values.device.type == "mlu"
+            and os.getenv("LIGHTLLM_PLATFORM_PERF") == "1"
+            and os.getenv("LIGHTLLM_VIT_MLUGRAPH", "1") == "1"
+        ):
+            all_img_embeds = self._graph_forward(pixel_values, target_sizes.cpu())
+        if all_img_embeds is None:
+            hidden_states, target_sizes = self.vision_tower(pixel_values, self.move_to_infer_device(target_sizes))
+            all_img_embeds = self.merger(hidden_states, target_sizes)
 
         return all_img_embeds, uuids, valid_ids

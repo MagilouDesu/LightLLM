@@ -5,12 +5,43 @@ from lightllm.server.router.model_infer.pin_mem_manager import g_pin_mem_manager
 from lightllm.utils.envs_utils import get_env_start_args
 
 
+def _plain_greedy(reqs):
+    """Skip transfers only when every penalty, mask and temperature is an identity."""
+    for req in reqs:
+        params = req.sampling_param.shm_param
+        if (
+            params.top_k != 1
+            or params.temperature != 1.0
+            or params.presence_penalty != 0.0
+            or params.frequency_penalty != 0.0
+            or params.repetition_penalty != 1.0
+            or params.exponential_decay_length_penalty.to_tuple()[1] != 1.0
+            or len(req.sampling_param.invalid_token_ids) > 0
+            or req.get_cur_total_len() - req.shm_req.input_len < params.min_new_tokens - 1
+        ):
+            return False
+    return bool(reqs)
+
+
+def _greedy_sample(logits, probs):
+    ids = torch.argmax(logits, -1)
+    selected = torch.gather(probs, dim=1, index=ids.view(-1, 1))
+    return ids.view(-1), torch.log(selected).view(-1)
+
+
 def sample(
     logits: torch.Tensor,
     reqs: List[InferReq],
     eos_id: List[int] = [2],
     post_penalty_mask_func: Optional[Callable[[torch.Tensor], None]] = None,
 ):
+    if (
+        g_infer_context.platform_backend.runtime.fast_greedy
+        and post_penalty_mask_func is None
+        and _plain_greedy(reqs)
+    ):
+        return _greedy_sample(logits, torch.softmax(logits, dim=-1))
+
     (
         b_req_idx,
         b_temperatures,
@@ -95,9 +126,7 @@ def sample(
     probs = torch.softmax(logits, dim=-1)
 
     if is_all_greedy:
-        batch_next_token_ids = torch.argmax(logits, -1)
-        batch_next_token_probs = torch.gather(probs, dim=1, index=batch_next_token_ids.view(-1, 1))
-        return batch_next_token_ids.view(-1), torch.log(batch_next_token_probs).view(-1)
+        return _greedy_sample(logits, probs)
 
     elif skip_top_k and skip_top_p:
         # topk 等于整个词表，topp 等于1.0，等价于不进行topk topp过滤，直接进行随机采样，可以提升采样速度

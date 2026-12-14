@@ -8,34 +8,13 @@ from typing import List, Union
 from safetensors import safe_open
 from io import BytesIO
 from lightllm.models.visual_utils import VisualDeviceMixin
-from lightllm.platform import get_backend
+from lightllm.models.vision_graph import VisionGraphRunner
 from lightllm.server.multimodal_params import MultimodalParams, ImageItem
 from lightllm.server.embed_cache.utils import read_shm, get_shm_name_data
 from lightllm.utils.log_utils import init_logger
 
 
 logger = init_logger(__name__)
-
-
-class _VisionGraphRunner:
-    def __init__(self, model, pixel_values):
-        self.backend = get_backend()
-        self.input = torch.zeros_like(pixel_values)
-        with torch.no_grad():
-            for _ in range(2):
-                model._vit_forward_impl(self.input)
-            self.backend.runtime.synchronize()
-            self.pool = self.backend.graph.graph_pool_handle()
-            self.graph = self.backend.graph.create_graph()
-            with self.backend.graph.graph(self.graph, pool=self.pool):
-                self.output = model._vit_forward_impl(self.input)
-        self.backend.graph.replay_graph(self.graph)
-        self.backend.runtime.synchronize()
-
-    def run(self, pixel_values):
-        self.input.copy_(pixel_values)
-        self.backend.graph.replay_graph(self.graph)
-        return self.output
 
 
 class LlavaVisionModel(VisualDeviceMixin):
@@ -136,7 +115,7 @@ class LlavaVisionModel(VisualDeviceMixin):
                 capacity = int(os.getenv("LIGHTLLM_VIT_MLUGRAPH_CACHE", "32"))
                 if len(self._vit_runners) < capacity:
                     try:
-                        runner = _VisionGraphRunner(self, x)
+                        runner = VisionGraphRunner(self._vit_forward_impl, x)
                         self._vit_runners[key] = runner
                     except RuntimeError as error:
                         logger.warning("Vision graph capture failed for %s; using eager: %s", key, error)

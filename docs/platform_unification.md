@@ -38,6 +38,8 @@ LLaVA-1.5 checkpoint; the tested MiniCPM-V-4.6 and InternVL checkpoints use bf16
 MLU registration is handled by `MluRuntime`; no `sitecustomize.py` or global
 replacement of `Tensor.is_cuda` is required.
 
+For opt-in single-device comparisons, see [multimodal performance profiles](multimodal_perf.md).
+
 ## Integration details
 
 - Device placement checks use `BackendRuntime.is_device_tensor`, including KV

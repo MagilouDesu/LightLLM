@@ -85,6 +85,10 @@ class MluSdpaAttBackend(TritonAttBackend):
 
 @dataclass
 class MluSdpaPrefillState(TritonPrefillAttState):
+    # SDPA preserves query layout. Its paged plan requires host reads, so only
+    # execute attention in the replay callback, never in a shape-probing graph.
+    output_matches_query = True
+
     def _nomarl_prefill_att(self, q, k, v, att_control, alloc_func=torch.empty):
         # Host metadata reads cannot be captured. Keep graph and windowed paths
         # on the existing Triton implementation.

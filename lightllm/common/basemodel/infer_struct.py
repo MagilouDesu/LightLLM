@@ -142,7 +142,7 @@ class InferStateInfo:
                 self.b_kv_seq_len,
                 self.b1_cu_kv_seq_len,
                 self.position_ids,
-            ) = gen_decode_params(self.b_seq_len)
+            ) = gen_decode_params(self.b_seq_len, fused=self.platform_backend.runtime.fuse_decode_params)
             self.b_kv_start_loc = self.b1_cu_kv_seq_len[0:-1]
         if self.platform_backend.name == "ascend":
             self.seq_len_manager.update(self.b1_cu_q_seq_len, self.b_kv_seq_len)
