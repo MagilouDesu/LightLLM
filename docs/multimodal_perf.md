@@ -47,6 +47,12 @@ limit and use the existing eager path. The optimization targets FP16 MHA with
 partition in one tile instead of sixteen. The second stage uses one warp.
 The decode profile retains the standard tile and graph settings.
 
+The first stage uses signed 32-bit offsets only when both KV views fit.
+The bound includes the gaps between rows in interleaved caches. Larger
+views retain 64-bit offsets. This only changes address arithmetic. Model
+weights, KV data, attention scores and accumulation keep their original
+types.
+
 With batch size one the performance profile also sets
 `LIGHTLLM_MLU_VISION_PIPELINE=1`. In normal single-rank vision serving,
 two CPU workers prepare up to four LLaVA images ahead of the device.

@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from lightllm.common.basemodel.triton_kernel.att.decode_att.mha.flash_decoding.flash_decoding import (
+    _fits_int32_offsets,
     _short_mlu_decode,
     token_decode_attention_flash_decoding,
 )
@@ -24,6 +25,18 @@ def test_mlu_dispatch_boundaries(monkeypatch):
         assert not _short_mlu_decode(other, other, 1024)
 
 
+def test_mlu_offset_bounds():
+    # Metadata only: these strided views would otherwise need several GiB.
+    def cache(rows, row_stride):
+        return torch.empty_strided((rows, 32, 128), (row_stride, 128, 1), device="meta")
+
+    assert _fits_int32_offsets(cache(8193, 8192))
+    assert _fits_int32_offsets(cache(2**19, 4096))
+    assert not _fits_int32_offsets(cache(2**19 + 1, 4096))
+    assert not _fits_int32_offsets(cache(2**18 + 1, 8192))
+    assert not _fits_int32_offsets(cache(4, 8192).transpose(1, 2))
+
+
 def test_mlu_short_mha_replay(monkeypatch):
     pytest.importorskip("torch_mlu")
     if not torch.mlu.is_available():
@@ -42,8 +55,7 @@ def test_mlu_short_mha_replay(monkeypatch):
         max_kv_seq_len=1024,
     )
     monkeypatch.setenv("LIGHTLLM_MLU_SHORT_MHA", "1")
-    output = torch.empty_like(q)
-    token_decode_attention_flash_decoding(q, state, k, v, out=output)
+    output = token_decode_attention_flash_decoding(q, state, k, v)
     graph = torch.mlu.MLUGraph()
     with torch.mlu.graph(graph):
         token_decode_attention_flash_decoding(q, state, k, v, out=output)
