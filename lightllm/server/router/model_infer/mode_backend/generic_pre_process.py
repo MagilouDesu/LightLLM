@@ -7,7 +7,34 @@ from lightllm.common.basemodel.batch_objs import ModelInput
 INT64_MAX = torch.iinfo(torch.int64).max
 
 
+def _stash_maca_pd_mem_indexes(run_reqs, b_q_seq_len, mem_indexes) -> None:
+    # 分配时下标就在 CPU 上。PD 组传输任务再从 GPU 表里 .cpu()，每个请求一次同步。
+    try:
+        from lightllm.utils.device_utils import is_maca
+
+        if not is_maca():
+            return
+    except Exception:
+        return
+    if mem_indexes is None or mem_indexes.numel() == 0 or not run_reqs:
+        return
+    q_lens = [int(x) for x in b_q_seq_len.tolist()]
+    if sum(q_lens) != int(mem_indexes.numel()):
+        return
+    flat = mem_indexes.tolist()
+    offset = 0
+    for req, q_len in zip(run_reqs, q_lens):
+        chunk = flat[offset : offset + q_len]
+        offset += q_len
+        if getattr(req, "_maca_pd_mem_indexes", None) is None:
+            req._maca_pd_mem_base = req.cur_kv_len
+            req._maca_pd_mem_indexes = chunk
+        else:
+            req._maca_pd_mem_indexes.extend(chunk)
+
+
 def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> Tuple[ModelInput, List[InferReq]]:
+    token_lookback = []
     run_reqs = []
     total_token_num = 0
     input_ids = []
@@ -22,6 +49,7 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
     b_is_decode_req = []
 
     for req in req_objs:
+        token_lookback.extend(req.take_token_lookback())
         run_reqs.append(req)
         batch_multimodal_params.append(req.multimodal_params)
         b_last_mem_index.append(req.last_kv_mem_index)
@@ -80,6 +108,7 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
     )
     for i, req in enumerate(req_objs):
         req.last_kv_mem_index = b_last_mem_index[i].item()
+    _stash_maca_pd_mem_indexes(run_reqs, b_q_seq_len, mem_indexes)
 
     model_input = ModelInput(
         batch_size=b_seq_len.shape[0],
@@ -95,6 +124,7 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
         b_is_decode_req=b_is_decode_req,
         b_ready_cache_len=b_ready_cache_len,
         b_prefill_start_loc=b_prefill_start_loc,
+        token_lookback=token_lookback,
         is_prefill=True,
         b_prefill_has_output_cpu=b_prefill_has_output,
         multimodal_params=batch_multimodal_params,
@@ -104,21 +134,23 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
 
 
 def prepare_decode_inputs(req_objs: List[InferReq]) -> Tuple[ModelInput, List[InferReq]]:
+    token_lookback = []
     run_reqs: List[InferReq] = []
     total_token_num = 0
     b_req_idx = []
     b_mtp_index = []
     b_seq_len = []
-    b_q_seq_len = []
+    first_rows = []
     b_last_mem_index = []
     multimodal_params = []
     for req in req_objs:
+        token_lookback.extend(req.take_token_lookback())
+        first_rows.append(len(run_reqs))
         run_reqs.append(req)
         b_req_idx.append(req.req_idx)
         seq_len = req.get_cur_total_len()
         assert req.cur_kv_len == seq_len - 1, f"{req.cur_kv_len} {seq_len}"
         b_seq_len.append(seq_len)
-        b_q_seq_len.append(1)
         total_token_num += seq_len
         b_mtp_index.append(0)
         multimodal_params.append(req.multimodal_params)
@@ -132,13 +164,11 @@ def prepare_decode_inputs(req_objs: List[InferReq]) -> Tuple[ModelInput, List[In
             total_token_num += seq_len
             b_mtp_index.append(step + 1)
             multimodal_params.append(req.multimodal_params)
-            b_q_seq_len.append(1)
             b_last_mem_index.append(req.last_kv_mem_index)
 
     # 空 DP rank 同样构建完整的 decode ModelInput；BaseModel 会在 token
     # gather 和 attention 初始化之前补入内部 dummy request。
     max_kv_seq_len = max(b_seq_len, default=0)
-    max_q_seq_len = max(b_q_seq_len, default=1)
 
     # Allocate pinned tensors with lifetimes managed by PyTorch for asynchronous MACA copies.
     pin = g_infer_context.platform_backend.runtime.pin_decode_metadata
@@ -168,14 +198,14 @@ def prepare_decode_inputs(req_objs: List[InferReq]) -> Tuple[ModelInput, List[In
         b_last_mem_index=b_last_mem_index,
         b_req_idx=b_req_idx,
     )
-    for req, mtp_index, mem_index in zip(run_reqs, b_mtp_index, mem_indexes):
-        if mtp_index == 0:
-            req.last_kv_mem_index = mem_index.item()
+    slots = mem_indexes.tolist()
+    for req, first_row in zip(req_objs, first_rows):
+        req.last_kv_mem_index = slots[first_row]
 
     model_input = ModelInput(
         batch_size=b_seq_len.shape[0],
         total_token_num=total_token_num,
-        max_q_seq_len=max_q_seq_len,
+        max_q_seq_len=1,
         max_kv_seq_len=max_kv_seq_len,
         input_ids=None,
         mem_indexes_cpu=mem_indexes,
@@ -185,6 +215,7 @@ def prepare_decode_inputs(req_objs: List[InferReq]) -> Tuple[ModelInput, List[In
         b_position_delta=b_position_delta,
         b_shared_seq_len=b_shared_seq_len,
         b_shared_radix_node_id=b_shared_radix_node_id,
+        token_lookback=token_lookback,
         is_prefill=False,
         multimodal_params=multimodal_params,
     )

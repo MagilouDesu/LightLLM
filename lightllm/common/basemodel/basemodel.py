@@ -192,6 +192,9 @@ class TpPartBaseModel:
         ]
         return
 
+    def _filter_hf_weight_keys(self, keys):
+        return keys
+
     def load_weights(self, weight_dict: dict):
         assert weight_dict is None or isinstance(weight_dict, dict), "weight_dict must be a dict or None"
         load_hf_weights(
@@ -200,6 +203,7 @@ class TpPartBaseModel:
             pre_post_layer=self.pre_post_weight,
             transformer_layer_list=self.trans_layers_weight,
             weight_dict=weight_dict,
+            weight_key_filter=self._filter_hf_weight_keys,
         )
         self.pre_post_weight.verify_load()
         [weight.verify_load() for weight in self.trans_layers_weight]
@@ -443,7 +447,7 @@ class TpPartBaseModel:
             if query_group_size > get_page_size():
                 raise ValueError("grouped draft decode requires a HOLD page large enough for its query group")
             return query_group_size
-        if getattr(getattr(self, "args", None), "mtp_mode", None) not in ("dspark", "dflash"):
+        if getattr(getattr(self, "args", None), "mtp_mode", None) not in ("dspark", "dflash", "dflash2"):
             return 1
         if get_page_size() == 1:
             return 1
