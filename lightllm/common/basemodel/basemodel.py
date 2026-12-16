@@ -404,6 +404,7 @@ class TpPartBaseModel:
         infer_state.b_seq_len = model_input.b_seq_len
         infer_state.b_mtp_index = model_input.b_mtp_index
         infer_state.decode_query_group_size = model_input.decode_query_group_size
+        infer_state.draft_tail_rows = model_input.draft_tail_rows
         infer_state.b_position_delta = model_input.b_position_delta
         if model_input.is_prefill:
             infer_state.prefill_request_slices = model_input.prefill_request_slices

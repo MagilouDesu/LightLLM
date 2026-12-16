@@ -65,6 +65,9 @@ class ModelInput:
     # MetaX INT8 KV 预填充复用路由切片（查询起止位置、请求 ID、前缀长度）。
     prefill_request_slices: Optional[tuple[tuple[int, int, int, int], ...]] = None
 
+    # 仅分组且未捕图的 EAGLE 草稿使用尾行，KV 仍写入所有行。
+    draft_tail_rows: Optional[torch.Tensor] = None
+
     # 采样前允许返回本卡词表分片。
     return_local_logits: bool = False
 
@@ -167,11 +170,7 @@ class ModelMtpOutputCollector:
     # - 未启用 MTP 时不收集投机特征，该字段同样为 None。
     spec_hidden: Optional[torch.Tensor] = None
 
-    # DSpark block draft 模型直接生成的 token id，形状通常为
-    # [request_count * block_size]。
-    # - 仅 DSpark 启用 Markov head（markov_rank > 0）时由 head 直接生成并返回。
-    # - DSpark 未启用 Markov head 时为 None，调用方从普通 logits 执行 argmax。
-    # - Vanilla MTP、EAGLE、EAGLE3、DFlash 以及未启用 MTP 的模型均不使用该字段。
+    # DSpark 或 EAGLE 直接给出的草稿 ID，缺省时从 logits 选取。
     draft_token_ids: Optional[torch.Tensor] = None
 
     # DSpark confidence head 输出的原始置信度 logits，形状通常为
