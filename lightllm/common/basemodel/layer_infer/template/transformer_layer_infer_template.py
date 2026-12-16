@@ -81,7 +81,11 @@ class TransformerLayerInferTpl(TransformerLayerInfer):
         return input_embdings
 
     def token_attention_forward(self, input_embdings, infer_state: InferStateInfo, layer_weight):
-        q, cache_kv = self._get_qkv(input_embdings, infer_state, layer_weight)
+        return self._token_attention_from_qkv(
+            *self._get_qkv(input_embdings, infer_state, layer_weight), infer_state, layer_weight
+        )
+
+    def _token_attention_from_qkv(self, q, cache_kv, infer_state, layer_weight):
         self._post_cache_kv(cache_kv, infer_state, layer_weight)
         o = self._token_attention_kernel(q, infer_state, layer_weight)
         q = None

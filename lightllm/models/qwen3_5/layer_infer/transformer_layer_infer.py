@@ -1,6 +1,7 @@
 import torch
 from typing import Tuple
 
+from lightllm.common.quantization.w8a8 import w8a8MacaQuantizationMethod
 from lightllm.models.qwen3next.layer_infer.transformer_layer_infer import (
     Qwen3NextTransformerLayerInfer,
 )
@@ -66,6 +67,23 @@ class Qwen35TransformerLayerInfer(Qwen3NextTransformerLayerInfer):
         input = self._tpsp_allgather(input=input, infer_state=infer_state)
 
         qkv_gate_out = layer_weight.qkvo_gate_proj.mm(input)
+        return self._split_qkv_gate(qkv_gate_out, infer_state, layer_weight)
+
+    def _maca_decode_attention(self, hidden, infer_state, layer_weight, pending):
+        if (
+            not pending
+            or self.is_linear_attention_layer
+            or not isinstance(layer_weight.qkvo_gate_proj.quant_method, w8a8MacaQuantizationMethod)
+        ):
+            return super()._maca_decode_attention(hidden, infer_state, layer_weight, pending)
+
+        projected = self._norm_int8_projection(
+            hidden, layer_weight.att_norm_weight_, self.eps_, layer_weight.qkvo_gate_proj, pending.pop()
+        )
+        q, cache_kv = self._split_qkv_gate(projected, infer_state, layer_weight)
+        return self._token_attention_from_qkv(q, cache_kv, infer_state, layer_weight)
+
+    def _split_qkv_gate(self, qkv_gate_out, infer_state, layer_weight):
         qkv_out, o_gate = qkv_gate_out.split(
             [
                 self.tp_q_head_num_ * self.head_dim_ + (self.tp_k_head_num_ + self.tp_v_head_num_) * self.head_dim_,

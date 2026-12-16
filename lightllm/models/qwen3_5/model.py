@@ -1,5 +1,7 @@
 import os
 import json
+
+from lightllm.common.basemodel.hidden_collector import HiddenCollector
 from lightllm.models.registry import ModelRegistry
 from lightllm.models.qwen3next.model import Qwen3NextTpPartModel
 from lightllm.models.qwen3_5.layer_weights.transformer_layer_weight import (
@@ -58,6 +60,31 @@ class Qwen3_5TpPartModel(Qwen3NextTpPartModel):
     transformer_layer_infer_class = Qwen35TransformerLayerInfer
 
     infer_state_class = Qwen35InferStateInfo
+
+    def _init_some_value(self):
+        super()._init_some_value()
+        self._enable_cross_layer_fusion = (
+            self.layers_num > 1
+            and self.transformer_layer_infer_class is Qwen35TransformerLayerInfer
+            and all(layer._enable_maca_norm_fusion for layer in self.layers_infer)
+        )
+
+    def _decode_layers(self, input_embs, infer_state):
+        # 收集中间层时，每层都要先完成残差相加。
+        if (
+            not self._enable_cross_layer_fusion
+            or getattr(type(infer_state.hidden_collector), "add", None) is not HiddenCollector.add
+            or not Qwen35TransformerLayerInfer._can_fuse_maca_norm_input(input_embs)
+        ):
+            return super()._decode_layers(input_embs, infer_state)
+
+        # FFN 残差留到下一层归一化时合并，末层直接加回。
+        pending = []
+        for i in range(self.layers_num):
+            layer = self.layers_infer[i]
+            pending.append(layer._maca_decode_delta(input_embs, infer_state, self.trans_layers_weight[i], pending))
+        input_embs.add_(pending.pop().view_as(input_embs))
+        return input_embs
 
     def _init_config(self):
         config_path = os.path.join(self.weight_dir_, "config.json")

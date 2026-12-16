@@ -62,6 +62,13 @@ class Qwen3NextTpPartModel(Qwen3MOEModel):
         super()._init_config()
         self.num_kv_heads = max(self.config["num_key_value_heads"] // self.tp_world_size_, 1)
 
+    def _init_some_value(self):
+        super()._init_some_value()
+        # 每层只检查一次权重和并行配置。
+        for layer, weight in zip(self.layers_infer, self.trans_layers_weight):
+            layer._enable_maca_norm_fusion = layer._supports_maca_norm_fusion(weight)
+            layer._enable_maca_gated_norm_fusion = layer._supports_maca_gated_norm_fusion(weight)
+
     def _init_mem_manager(self):
         assert self.config["num_attention_heads"] % self.tp_world_size_ == 0
         start_args: StartArgs = get_env_start_args()

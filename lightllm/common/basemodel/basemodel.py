@@ -807,34 +807,40 @@ class TpPartBaseModel:
         dist_group_manager.clear_deepep_buffer()
         return model_output
 
+    def _decode_layers(self, input_embs, infer_state):
+        for i in range(self.layers_num):
+            layer = self.layers_infer[i]
+            input_embs: torch.Tensor = layer.token_forward(input_embs, infer_state, self.trans_layers_weight[i])
+            infer_state.hidden_collector.add(layer_index=i, hidden=input_embs)
+        return input_embs
+
     def _token_forward(self, infer_state: InferStateInfo):
-        hidden_collector = infer_state.hidden_collector
         input_ids = infer_state.input_ids
         cuda_input_ids = input_ids
         input_embs = self.pre_infer.token_forward(cuda_input_ids, infer_state, self.pre_post_weight)
         input_embs = self.pre_infer._tpsp_sp_split(input=input_embs, infer_state=infer_state)
 
-        for i in range(self.layers_num):
-            layer = self.layers_infer[i]
-            input_embs: torch.Tensor = layer.token_forward(input_embs, infer_state, self.trans_layers_weight[i])
-            hidden_collector.add(layer_index=i, hidden=input_embs)
+        input_embs = self._decode_layers(input_embs, infer_state)
 
         last_input_embs = self.post_infer._tpsp_allgather(input=input_embs, infer_state=infer_state)
-        predict_logits: torch.Tensor = self.post_infer.token_forward(
-            last_input_embs, infer_state=infer_state, layer_weight=self.pre_post_weight
-        )
+        model_output = self._decode_output(last_input_embs, infer_state)
 
-        hidden_collector.add_final_hidden(last_input_embs)
-        model_output = ModelOutput(
-            logits=predict_logits.contiguous(),
-            mtp_collector=infer_state.hidden_collector.finish_output(infer_state=infer_state),
-        )
-
-        # 在 cuda graph 模式下，输出需要转为 no ref tensor, 加强mem pool 的复用，降低显存的使用。
+        # 图输出解除引用，便于复用显存池。
         if infer_state.is_cuda_graph and self.platform_backend.name != "ascend":
             model_output.to_no_ref_tensor()
 
         return model_output
+
+    def _decode_output(self, last_input_embs: torch.Tensor, infer_state: InferStateInfo) -> ModelOutput:
+        predict_logits: torch.Tensor = self.post_infer.token_forward(
+            last_input_embs, infer_state=infer_state, layer_weight=self.pre_post_weight
+        )
+
+        infer_state.hidden_collector.add_final_hidden(last_input_embs)
+        return ModelOutput(
+            logits=predict_logits.contiguous(),
+            mtp_collector=infer_state.hidden_collector.finish_output(infer_state=infer_state),
+        )
 
     @torch.no_grad()
     def microbatch_overlap_prefill(self, model_input0: ModelInput, model_input1: ModelInput):
