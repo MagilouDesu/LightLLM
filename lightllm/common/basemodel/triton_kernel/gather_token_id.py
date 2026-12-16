@@ -109,6 +109,8 @@ def _fwd_kernel_gather(
     cur_next_token_id = tl.load(
         req_to_next_token_ids + cur_req_idx * req_to_next_token_ids_stride + cur_mtp_index, mask=block_mask
     )
+    # 输入用 0 替代 -1，验证仍读取原表。
+    cur_next_token_id = tl.where(cur_next_token_id == -1, 0, cur_next_token_id)
     tl.store(output + block_range, cur_next_token_id, mask=block_mask)
     return
 
@@ -164,6 +166,7 @@ def _fwd_kernel_gather_prefill_decode_mixed(
     cur_next_token_id = tl.load(
         req_to_next_token_ids + cur_req_idx * req_to_next_token_ids_stride + cur_mtp_index, mask=block_mask
     )
+    cur_next_token_id = tl.where(cur_next_token_id == -1, 0, cur_next_token_id)
     # Maca: mask must be boolean scalar type
     cur_is_decode_req = tl.load(b_is_decode_req + block_range, mask=block_mask, other=0)
     cur_is_decode_req = (cur_is_decode_req != 0).to(tl.int1)

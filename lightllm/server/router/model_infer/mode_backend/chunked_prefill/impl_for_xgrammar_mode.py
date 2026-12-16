@@ -201,6 +201,8 @@ class XgrammarBackend(ChunkedPrefillBackend):
                                 enabled_flags[group_start + offset] = True
                                 has_enabled_mask = True
                             if offset < len(draft_tokens):
+                                if draft_tokens[offset] == -1:
+                                    break
                                 grammar_was_active = not sample_params.xgrammar_in_reasoning
                                 if not self._accept_xgrammar_token(sample_params, draft_tokens[offset]):
                                     break

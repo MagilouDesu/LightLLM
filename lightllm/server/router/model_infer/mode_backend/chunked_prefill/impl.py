@@ -262,7 +262,6 @@ class ChunkedPrefillBackend(ModeBackend):
         decode_reqs: List[InferReq],
     ):
         """Run the speculative draft-and-verify decode flow."""
-        mtp_utils.flush_staged_constraint_tokens(self)
         model_input, run_reqs = prepare_decode_inputs(decode_reqs)
         spec_engine = self.spec_engine
         req_num = len(decode_reqs)
@@ -397,6 +396,8 @@ class ChunkedPrefillBackend(ModeBackend):
             extra_post_req_handle_func=self.extra_post_req_handle_func,
         )
 
+        # 草稿回拷已完成，在请求槽位复用前更新约束表。
+        mtp_utils.flush_staged_constraint_tokens(self)
         proposal.extra_mem_indexes_cpu.append(
             MtpMemIndexesToFree(
                 mem_indexes_cpu=model_input.mem_indexes_cpu,

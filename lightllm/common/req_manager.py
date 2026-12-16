@@ -335,9 +335,15 @@ class ReqSamplingParamsManager:
 
     def init_req_sampling_params(self, req: "InferReq"):
         shm_param = req.sampling_param.shm_param
-        self.req_to_next_token_ids[req.req_idx][0:1].fill_(req.get_last_gen_token())
+        last_token = req.get_last_gen_token()
+        row = self.req_to_next_token_ids[req.req_idx]
+        row[:1].fill_(last_token)
+        # 首轮尚无草稿，-1 不会与合法 token 匹配。
+        row[1:].fill_(-1)
         if self.req_to_next_token_ids_cpu is not None:
-            self.req_to_next_token_ids_cpu[req.req_idx][0:1].fill_(req.get_last_gen_token())
+            cpu_row = self.req_to_next_token_ids_cpu[req.req_idx]
+            cpu_row[0] = last_token
+            cpu_row[1:].fill_(-1)
         if self.req_to_next_token_scores is not None:
             self.req_to_next_token_scores[req.req_idx].fill_(0.0)
             self.req_to_next_token_scores[req.req_idx][0:1].fill_(1.0)
