@@ -339,7 +339,7 @@ def _causal_conv1d_varlen_kernel(
             xv = tl.load(x_base + (start + pos) * stride_x_t).to(tl.float32)
             acc = bias + w0 * h0 + w1 * h1 + w2 * h2 + w3 * xv
             acc = acc * tl.sigmoid(acc)
-            tl.store(o_base + (start + pos) * stride_o_t, acc.to(tl.bfloat16))
+            tl.store(o_base + (start + pos) * stride_o_t, acc)
             h0 = h1
             h1 = h2
             h2 = xv
@@ -350,22 +350,21 @@ def _causal_conv1d_varlen_kernel(
                 xv = tl.load(x_base + (start + pos) * stride_x_t).to(tl.float32)
                 acc = bias + w0 * h0 + w1 * h1 + w2 * h2 + w3 * xv
                 acc = acc * tl.sigmoid(acc)
-                tl.store(o_base + (start + pos) * stride_o_t, acc.to(tl.bfloat16))
+                tl.store(o_base + (start + pos) * stride_o_t, acc)
                 h0 = h1
                 h1 = h2
                 h2 = xv
 
-    if seqlen > t0 and seqlen <= t0 + BLOCK_T:
+    # 首块先读历史再写回，避免末块提前覆盖历史。
+    if t0 == 0:
         st = state_ptr + slot * stride_st_slot + offs * stride_st_d
-        for col in tl.static_range(3):
-            src = seqlen - 3 + col
-            if src >= 0:
-                val = tl.load(x_base + (start + src) * stride_x_t)
-            elif has_init != 0:
-                val = tl.load(st + (src + 3) * stride_st_w)
-            else:
-                val = tl.zeros((BLOCK_D,), dtype=tl.bfloat16)
-            tl.store(st + col * stride_st_w, val)
+        if seqlen > BLOCK_T:
+            h0 = tl.load(x_base + (end - 3) * stride_x_t).to(tl.float32)
+            h1 = tl.load(x_base + (end - 2) * stride_x_t).to(tl.float32)
+            h2 = tl.load(x_base + (end - 1) * stride_x_t).to(tl.float32)
+        tl.store(st, h0)
+        tl.store(st + stride_st_w, h1)
+        tl.store(st + 2 * stride_st_w, h2)
 
 
 def _triton_varlen_supported(
