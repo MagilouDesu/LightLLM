@@ -1,5 +1,6 @@
 import os
 import ctypes
+import threading
 from typing import Optional, List, Tuple, Union
 from transformers import GenerationConfig
 from lightllm.server.req_id_generator import MAX_BEST_OF
@@ -116,6 +117,24 @@ class StopSequenceGroups(ctypes.Structure):
         )
 
 
+_xgrammar_cache = threading.local()
+
+
+def _get_xgrammar_compiler(tokenizer):
+    import xgrammar as xgr
+    from transformers import PreTrainedTokenizerBase
+
+    while not isinstance(tokenizer, PreTrainedTokenizerBase) and hasattr(tokenizer, "tokenizer"):
+        tokenizer = tokenizer.tokenizer
+
+    # 每个线程只复用当前分词器的编译器，校验后不保留用户规则。
+    if not hasattr(_xgrammar_cache, "compiler") or _xgrammar_cache.tokenizer is not tokenizer:
+        info = xgr.TokenizerInfo.from_huggingface(tokenizer)
+        _xgrammar_cache.compiler = xgr.GrammarCompiler(info, max_threads=8, cache_enabled=False)
+        _xgrammar_cache.tokenizer = tokenizer
+    return _xgrammar_cache.compiler
+
+
 class RegularConstraint(ctypes.Structure):
     _pack_ = 4
     _fields_ = [
@@ -133,14 +152,7 @@ class RegularConstraint(ctypes.Structure):
             return
         try:
             if get_env_start_args().output_constraint_mode == "xgrammar":
-                import xgrammar as xgr
-                from transformers import PreTrainedTokenizerBase
-
-                while not isinstance(tokenizer, PreTrainedTokenizerBase) and hasattr(tokenizer, "tokenizer"):
-                    tokenizer = tokenizer.tokenizer
-                tokenizer_info = xgr.TokenizerInfo.from_huggingface(tokenizer)
-                xgrammar_compiler = xgr.GrammarCompiler(tokenizer_info, max_threads=8)
-                xgrammar_compiler.compile_regex(constraint)
+                _get_xgrammar_compiler(tokenizer).compile_regex(constraint)
             else:
                 import interegular
 
@@ -168,14 +180,7 @@ class GuidedGrammar(ctypes.Structure):
         self.length = len(constraint_bytes)
         try:
             if self.length > 0 and tokenizer is not None and constraint != "json":
-                import xgrammar as xgr
-                from transformers import PreTrainedTokenizerBase
-
-                while not isinstance(tokenizer, PreTrainedTokenizerBase) and hasattr(tokenizer, "tokenizer"):
-                    tokenizer = tokenizer.tokenizer
-                tokenizer_info = xgr.TokenizerInfo.from_huggingface(tokenizer)
-                xgrammar_compiler = xgr.GrammarCompiler(tokenizer_info, max_threads=8)
-                xgrammar_compiler.compile_grammar(constraint)
+                _get_xgrammar_compiler(tokenizer).compile_grammar(constraint)
         except Exception as e:
             raise ValueError(f"guided_grammar '{constraint}' has compile_grammar_error: {str(e)}")
         return
@@ -201,14 +206,7 @@ class GuidedJsonSchema(ctypes.Structure):
         self.length = len(constraint_bytes)
         try:
             if self.length > 0 and tokenizer is not None:
-                import xgrammar as xgr
-                from transformers import PreTrainedTokenizerBase
-
-                while not isinstance(tokenizer, PreTrainedTokenizerBase) and hasattr(tokenizer, "tokenizer"):
-                    tokenizer = tokenizer.tokenizer
-                tokenizer_info = xgr.TokenizerInfo.from_huggingface(tokenizer)
-                xgrammar_compiler = xgr.GrammarCompiler(tokenizer_info, max_threads=8)
-                xgrammar_compiler.compile_json_schema(constraint)
+                _get_xgrammar_compiler(tokenizer).compile_json_schema(constraint)
         except Exception as e:
             raise ValueError(f"guided_grammar '{constraint}' has compile_grammar_error: {str(e)}")
         return
