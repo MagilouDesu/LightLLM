@@ -271,8 +271,8 @@ def _causal_tail_merge_kernel(
     mask = offs < DIM
     q = tl.load(Q + batch * stride_qb + head * stride_qh + offs * stride_qd, mask=mask, other=0.0).to(tl.float32)
     seqlen = tl.load(SeqLens + batch)
-    query_i = head // n_q
-    kv_head = (head % n_q) // group
+    query_i = (head // group) % (N_TAIL + 1)
+    kv_head = head // (group * (N_TAIL + 1))
 
     neg = float("-inf")
     max_score = neg
@@ -321,8 +321,9 @@ def _causal_tail_merge_kernel(
     peak = tl.where(has_any, peak, 0.0)
     lse = peak + tl.log(tl.exp(tl.where(has_prefix, lse1, neg) - peak) + tl.exp(lse2 - peak))
     merged = tl.where(has_prefix, tl.exp(lse1 - lse), 0.0) * out1 + tl.where(has_tail, tl.exp(lse2 - lse), 0.0) * out2
+    output_head = query_i * n_q + kv_head * group + head % group
     tl.store(
-        Out + batch * stride_ob + head * stride_oh + offs * stride_od,
+        Out + batch * stride_ob + output_head * stride_oh + offs * stride_od,
         merged.to(Out.dtype.element_ty),
         mask=mask,
     )
@@ -390,7 +391,10 @@ def maca_grouped_causal_kvcache(
     if flash_attn_cuda is None:
         _, flash_attn_cuda = get_maca_flash_attn()
     batch, q_len, n_q, dim = q_bshd.shape
-    qq = q_bshd.reshape(batch, 1, q_len * n_q, dim)
+    n_kv = k_cache.shape[2]
+    # 将查询从 [查询, KV 头, 分组] 重排为 [KV 头, 查询, 分组]。
+    grouped_q = q_bshd.reshape(batch, q_len, n_kv, n_q // n_kv, dim).transpose(1, 2)
+    qq = grouped_q.reshape(batch, 1, q_len * n_q, dim)
     prefix = (cache_seqlens - (q_len - 1)).clamp_min(0)
     out1, lse1 = flash_attn_cuda.fwd_kvcache(
         qq,
