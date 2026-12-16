@@ -9,7 +9,8 @@ from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
 
 from ..base_att import AttControl
-from .fp import PagedFa3AttBackend, PagedFa3DecodeAttState, PagedFa3PrefillAttState
+from .fp import PagedFa3DecodeAttState, PagedFa3PrefillAttState
+from .fp_metax import PagedFa3MetaXAttBackend
 from .fp_npu import (
     PagedFa3AscendAttBackend,
     PagedFa3AscendDecodeAttState,
@@ -582,7 +583,7 @@ class PagedFa3Int8KVAscendDecodeAttState(PagedFa3AscendDecodeAttState):
     platforms=("maca",),
     validate_name="fa3",
 )
-class PagedFa3Int8KVMacaAttBackend(PagedFa3AttBackend):
+class PagedFa3Int8KVMacaAttBackend(PagedFa3MetaXAttBackend):
 
     # Group fixed native-MTP verify rows to reuse their common INT8 KV prefix.
     supports_grouped_eagle_extend = True

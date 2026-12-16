@@ -34,12 +34,6 @@ def _apply_activation(out: torch.Tensor, activation: Optional[str]) -> torch.Ten
     return out
 
 
-def _to_channel_last(x: torch.Tensor) -> torch.Tensor:
-    if x.stride(-2) == 1:
-        return x
-    return x.transpose(-1, -2).contiguous().transpose(-1, -2)
-
-
 def _has_init_one(has_initial_state) -> bool:
     if has_initial_state is None:
         return False
@@ -261,83 +255,6 @@ def _causal_conv1d_update_pytorch(
     if unsqueeze:
         out = out.squeeze(-1)
     return out
-
-
-def _maca_run_one_varlen_seq(
-    fwd,
-    seq: torch.Tensor,
-    weight: torch.Tensor,
-    bias: Optional[torch.Tensor],
-    init_state: Optional[torch.Tensor],
-    activation: Optional[str],
-    need_final_state: bool,
-):
-    x_b = _to_channel_last(seq.unsqueeze(0))
-    if not need_final_state and init_state is None:
-        out = fwd(x_b, weight, bias, activation=activation)
-        return out[0], None
-
-    state_len = weight.shape[1] - 1
-    if init_state is None:
-        init_cl = _to_channel_last(
-            torch.zeros(1, seq.shape[0], state_len, device=seq.device, dtype=seq.dtype)
-        )
-    else:
-        init_cl = _to_channel_last(init_state.unsqueeze(0).contiguous())
-    final = torch.empty_like(init_cl)
-    out, final_states = fwd(
-        x_b,
-        weight,
-        bias,
-        initial_states=init_cl,
-        return_final_states=True,
-        final_states_out=final,
-        activation=activation,
-    )
-    return out[0], final_states[0]
-
-
-def _causal_conv1d_fn_maca(
-    fwd,
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    bias: Optional[torch.Tensor] = None,
-    query_start_loc: Optional[torch.Tensor] = None,
-    cache_indices: Optional[torch.Tensor] = None,
-    has_initial_state: Optional[torch.Tensor] = None,
-    conv_states: Optional[torch.Tensor] = None,
-    activation: Optional[str] = "silu",
-    pad_slot_id: int = -1,
-):
-    # maca kernel is (B, D, L). Packed varlen is split per sequence then run as B=1.
-    if query_start_loc is None:
-        return _causal_conv1d_fn_pytorch(
-            x,
-            weight,
-            bias=bias,
-            query_start_loc=None,
-            cache_indices=cache_indices,
-            has_initial_state=has_initial_state,
-            conv_states=conv_states,
-            activation=activation,
-            pad_slot_id=pad_slot_id,
-        )
-
-    need_state = conv_states is not None
-
-    def _run_one(seq: torch.Tensor, init):
-        return _maca_run_one_varlen_seq(fwd, seq, weight, bias, init, activation, need_state)
-
-    return _apply_packed_varlen(
-        x,
-        query_start_loc,
-        cache_indices,
-        has_initial_state,
-        conv_states,
-        pad_slot_id,
-        weight.shape[1] - 1,
-        _run_one,
-    )
 
 
 # Channel-contiguous varlen prefill. BLOCK_D matches 2 warps of 64 so each
@@ -606,13 +523,37 @@ def causal_conv1d_fn(
         raise NotImplementedError("activation must be None, silu, or swish")
 
     bias = bias.contiguous() if bias is not None else None
-    maca_fwd = None
     if is_maca():
-        from .causal_conv1d_metax import _get_metax_ops
+        from .causal_conv1d_metax import causal_conv1d_fn_metax as forward
+    else:
+        forward = _causal_conv1d_fn_default
 
-        maca_fwd, _ = _get_metax_ops()
-    sgl_fwd = None if maca_fwd is not None else _get_sgl_ops()[0]
-    if maca_fwd is None and sgl_fwd is None and _triton_varlen_supported(
+    return forward(
+        x,
+        weight,
+        bias,
+        query_start_loc,
+        cache_indices,
+        has_initial_state,
+        conv_states,
+        activation,
+        pad_slot_id,
+    )
+
+
+def _causal_conv1d_fn_default(
+    x,
+    weight,
+    bias,
+    query_start_loc,
+    cache_indices,
+    has_initial_state,
+    conv_states,
+    activation,
+    pad_slot_id,
+):
+    fwd, _ = _get_sgl_ops()
+    if fwd is None and _triton_varlen_supported(
         x, weight, bias, query_start_loc, cache_indices, has_initial_state, conv_states, activation
     ):
         return _causal_conv1d_fn_triton(
@@ -629,22 +570,8 @@ def causal_conv1d_fn(
     if x.stride(-1) != 1:
         x = x.contiguous()
 
-    if maca_fwd is not None:
-        return _causal_conv1d_fn_maca(
-            maca_fwd,
-            x,
-            weight,
-            bias=bias,
-            query_start_loc=query_start_loc,
-            cache_indices=cache_indices,
-            has_initial_state=has_initial_state,
-            conv_states=conv_states,
-            activation=activation,
-            pad_slot_id=pad_slot_id,
-        )
-
-    if sgl_fwd is not None:
-        sgl_fwd(
+    if fwd is not None:
+        fwd(
             x,
             weight,
             bias,
