@@ -10,15 +10,7 @@ from lightllm.utils.envs_utils import get_env_start_args, get_page_size
 from lightllm.common.basemodel.triton_kernel.fa3_utils import page_table_copy
 from lightllm.common.basemodel.triton_kernel.gen_prefill_params import gen_cumsum_pad0_tensor
 from lightllm.platform.base.attention import register_att_backend
-
-try:
-    from flash_attn import flash_attn_varlen_func as maca_flash_attn_varlen_func
-    from flash_attn import flash_attn_with_kvcache as maca_flash_attn_with_kvcache
-    import flash_attn_2_cuda as maca_flash_attn_cuda
-except ImportError:
-    maca_flash_attn_varlen_func = None
-    maca_flash_attn_with_kvcache = None
-    maca_flash_attn_cuda = None
+from .fp_metax import get_maca_flash_attn
 
 
 @triton.jit(do_not_specialize=["softmax_scale"])
@@ -179,11 +171,15 @@ def _maca_decode_num_splits(batch):
     return 16 if batch >= 64 else 0
 
 
-def maca_grouped_causal_kvcache(q_bshd, k_cache, v_cache, block_table, cache_seqlens, softmax_scale):
+def maca_grouped_causal_kvcache(
+    q_bshd, k_cache, v_cache, block_table, cache_seqlens, softmax_scale, *, flash_attn_cuda=None
+):
+    if flash_attn_cuda is None:
+        _, flash_attn_cuda = get_maca_flash_attn()
     batch, q_len, n_q, dim = q_bshd.shape
     qq = q_bshd.reshape(batch, 1, q_len * n_q, dim)
     prefix = (cache_seqlens - (q_len - 1)).clamp_min(0)
-    out1, lse1 = maca_flash_attn_cuda.fwd_kvcache(
+    out1, lse1 = flash_attn_cuda.fwd_kvcache(
         qq,
         k_cache,
         v_cache,
@@ -260,14 +256,7 @@ class PagedFa3AttBackend(BaseAttBackend):
                     "MetaX FlashAttention requires PAGE_SIZE to be a multiple "
                     f"of 16, but got PAGE_SIZE={self.page_size}"
                 )
-            if (
-                maca_flash_attn_varlen_func is None
-                or maca_flash_attn_with_kvcache is None
-            ):
-                raise RuntimeError(
-                    "MetaX paged FlashAttention requires flash_attn_varlen_func "
-                    "and flash_attn_with_kvcache from the flash_attn package"
-                )
+            self.flash_attn, self.flash_attn_cuda = get_maca_flash_attn()
         self.get_page_table_buffer()
 
     def get_page_table_buffer(self):
@@ -332,7 +321,7 @@ class PagedFa3PrefillAttState(BasePrefillAttState):
                 raise NotImplementedError(
                     "MetaX FlashAttention does not support attention sinks"
                 )
-            return maca_flash_attn_varlen_func(
+            return self.backend.flash_attn.flash_attn_varlen_func(
                 q=q,
                 k=k.view(-1, self.backend.page_size, k.shape[1], k.shape[2]),
                 v=v.view(-1, self.backend.page_size, v.shape[1], v.shape[2]),
@@ -530,7 +519,7 @@ class PagedFa3DecodeAttState(BaseDecodeAttState):
             k.stride(1), v.stride(1), k.stride(2), v.stride(2),
             k.shape[1], k.shape[2], 256,
         )
-        return maca_flash_attn_varlen_func(
+        return self.backend.flash_attn.flash_attn_varlen_func(
             q=q, k=packed_k, v=packed_v,
             cu_seqlens_q=self.cu_seqlens_q, cu_seqlens_k=self.cu_seqlens_k,
             max_seqlen_q=self.decode_max_q_seq_len, max_seqlen_k=self.block_max_kv_len,
@@ -542,7 +531,7 @@ class PagedFa3DecodeAttState(BaseDecodeAttState):
         q_len = q_bshd.shape[1]
         group = q_bshd.shape[2] // k_cache.shape[2]
         if q_len > 1 and group > q_len:
-            if window_size == (-1, -1) and maca_flash_attn_cuda is not None:
+            if window_size == (-1, -1):
                 return maca_grouped_causal_kvcache(
                     q_bshd,
                     k_cache,
@@ -550,11 +539,12 @@ class PagedFa3DecodeAttState(BaseDecodeAttState):
                     self.page_table,
                     self.b_att_seq_len,
                     sm_scale,
+                    flash_attn_cuda=self.backend.flash_attn_cuda,
                 )
             out = alloc_func(q_bshd.shape, dtype=q_bshd.dtype, device=q_bshd.device)
             for i in range(q_len):
                 seqlens_i = (self.b_att_seq_len - (q_len - 1 - i)).clamp_min(0)
-                out[:, i : i + 1] = maca_flash_attn_with_kvcache(
+                out[:, i : i + 1] = self.backend.flash_attn.flash_attn_with_kvcache(
                     q=q_bshd[:, i : i + 1],
                     k_cache=k_cache,
                     v_cache=v_cache,
@@ -566,7 +556,7 @@ class PagedFa3DecodeAttState(BaseDecodeAttState):
                     softcap=0.0,
                 )
             return out
-        return maca_flash_attn_with_kvcache(
+        return self.backend.flash_attn.flash_attn_with_kvcache(
             q=q_bshd,
             k_cache=k_cache,
             v_cache=v_cache,
@@ -603,7 +593,7 @@ class PagedFa3DecodeAttState(BaseDecodeAttState):
                 )
 
             if self.has_partial_block:
-                return maca_flash_attn_varlen_func(
+                return self.backend.flash_attn.flash_attn_varlen_func(
                     q=q,
                     k=k.view(-1, self.backend.page_size, k.shape[1], k.shape[2]),
                     v=v.view(-1, self.backend.page_size, v.shape[1], v.shape[2]),

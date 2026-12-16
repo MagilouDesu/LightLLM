@@ -9,13 +9,7 @@ from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
 
 from ..base_att import AttControl
-from .fp import (
-    PagedFa3AttBackend,
-    PagedFa3DecodeAttState,
-    PagedFa3PrefillAttState,
-    maca_flash_attn_varlen_func,
-    maca_flash_attn_with_kvcache,
-)
+from .fp import PagedFa3AttBackend, PagedFa3DecodeAttState, PagedFa3PrefillAttState
 from .fp_npu import (
     PagedFa3AscendAttBackend,
     PagedFa3AscendDecodeAttState,
@@ -23,11 +17,6 @@ from .fp_npu import (
 )
 from .prefix_flash_npu import can_use_prefix_flash, prefix_flash_attention
 from lightllm.common.basemodel.triton_kernel.kv_copy.ppl_int8kv_copy_kv import gather_dequant_int8kv
-
-try:
-    from flash_attn import flash_attn_func as maca_flash_attn_func
-except ImportError:
-    maca_flash_attn_func = None
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.infer_struct import InferStateInfo
@@ -601,11 +590,8 @@ class PagedFa3Int8KVMacaAttBackend(PagedFa3AttBackend):
     def __init__(self, model, page_size=None):
         super().__init__(model=model, page_size=page_size)
         self.quant_group_size = get_env_start_args().llm_kv_quant_group_size
-        if maca_flash_attn_func is None or maca_flash_attn_varlen_func is None:
-            raise RuntimeError(
-                "MetaX INT8 KV prefill requires flash_attn_func and "
-                "flash_attn_varlen_func from the flash_attn package"
-            )
+        if not callable(getattr(self.flash_attn, "flash_attn_func", None)):
+            raise RuntimeError("MetaX INT8 KV prefill requires flash_attn_func.")
         logger.warning(
             "MetaX flash_attn_with_kvcache_dequant is not used: it is numerically "
             "wrong except headdim=128 and requires PAGE_SIZE %% 256 == 0. "
@@ -704,7 +690,7 @@ class PagedFa3Int8KVMacaPrefillAttState(PagedFa3PrefillAttState):
         sm_scale = 1.0 / (q.shape[-1] ** 0.5)
 
         if self.prefix_total_token_num == 0:
-            return maca_flash_attn_varlen_func(
+            return self.backend.flash_attn.flash_attn_varlen_func(
                 q=q,
                 k=fresh_k,
                 v=fresh_v,
@@ -875,7 +861,7 @@ class PagedFa3Int8KVMacaPrefillAttState(PagedFa3PrefillAttState):
         if len(self.request_slices) == 1 and self.max_prefix_len >= 32768:
             # 打包后的 KV 只有一行，行号为 0，与原请求 ID 无关。
             # Q 的首个累积偏移量固定为 0，可直接用作缓存行索引。
-            return maca_flash_attn_with_kvcache(
+            return self.backend.flash_attn.flash_attn_with_kvcache(
                 q.unsqueeze(0),
                 k_pack.unsqueeze(0),
                 v_pack.unsqueeze(0),
@@ -890,7 +876,7 @@ class PagedFa3Int8KVMacaPrefillAttState(PagedFa3PrefillAttState):
             cu_seqlens_k = torch.tensor(cu_k, dtype=torch.int32, device=q.device)
         else:
             cu_seqlens_k = cu_seqlens_k.int()
-        return maca_flash_attn_varlen_func(
+        return self.backend.flash_attn.flash_attn_varlen_func(
             q=q,
             k=k_pack,
             v=v_pack,
@@ -1004,8 +990,8 @@ class PagedFa3Int8KVMacaPrefillAttState(PagedFa3PrefillAttState):
             acc_initialized[i] = True
             offset += q_len
 
-    @staticmethod
     def _flash_with_lse(
+        self,
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
@@ -1013,7 +999,7 @@ class PagedFa3Int8KVMacaPrefillAttState(PagedFa3PrefillAttState):
         sm_scale: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         q_len, n_q, _ = q.shape
-        result = maca_flash_attn_func(
+        result = self.backend.flash_attn.flash_attn_func(
             q.unsqueeze(0),
             k.unsqueeze(0),
             v.unsqueeze(0),
@@ -1025,10 +1011,10 @@ class PagedFa3Int8KVMacaPrefillAttState(PagedFa3PrefillAttState):
         if not isinstance(result, tuple) or len(result) < 2:
             raise RuntimeError("MetaX flash_attn_func did not return softmax LSE")
         out, lse = result[0].squeeze(0), result[1]
-        return out, PagedFa3Int8KVMacaPrefillAttState._normalize_lse(lse, q_len, n_q)
+        return out, self._normalize_lse(lse, q_len, n_q)
 
-    @staticmethod
     def _flash_varlen_with_lse(
+        self,
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
@@ -1039,7 +1025,7 @@ class PagedFa3Int8KVMacaPrefillAttState(PagedFa3PrefillAttState):
         sm_scale: float,
         causal: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        result = maca_flash_attn_varlen_func(
+        result = self.backend.flash_attn.flash_attn_varlen_func(
             q=q,
             k=k,
             v=v,
@@ -1055,7 +1041,7 @@ class PagedFa3Int8KVMacaPrefillAttState(PagedFa3PrefillAttState):
         if not isinstance(result, tuple) or len(result) < 2:
             raise RuntimeError("MetaX flash_attn_varlen_func did not return softmax LSE")
         n_q = q.shape[1]
-        return result[0], PagedFa3Int8KVMacaPrefillAttState._normalize_lse(result[1], q.shape[0], n_q)
+        return result[0], self._normalize_lse(result[1], q.shape[0], n_q)
 
     @staticmethod
     def _normalize_lse(lse: torch.Tensor, q_len: int, n_q: int) -> torch.Tensor:
