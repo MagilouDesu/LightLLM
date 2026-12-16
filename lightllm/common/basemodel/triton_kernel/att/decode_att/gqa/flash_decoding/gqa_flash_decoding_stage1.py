@@ -3,9 +3,7 @@ import triton
 import triton.language as tl
 from typing import Optional
 from lightllm.common.triton_utils.autotuner import autotune, Autotuner
-from lightllm.platform import get_backend
-
-_IS_MACA = get_backend().name == "maca"
+from lightllm.utils.device_utils import is_maca
 
 
 @triton.jit
@@ -180,7 +178,7 @@ def flash_decode_stage1(
 ):
     """ """
     if not run_config:
-        if _IS_MACA:
+        if is_maca():
             run_config = {"BLOCK_N": 32, "num_warps": 8, "num_stages": 1}
         else:
             run_config = {"BLOCK_N": 16, "num_warps": 4, "num_stages": 2}
@@ -196,7 +194,7 @@ def flash_decode_stage1(
     assert Lq == Lk
     assert Lk in {16, 32, 64, 128, 256, 512}
     if Lk >= 256:
-        if _IS_MACA:
+        if is_maca():
             BLOCK_N = min(BLOCK_N, 32)
             num_stages = min(num_stages, 1)
         else:

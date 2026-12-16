@@ -10,21 +10,10 @@ import triton
 import triton.language as tl
 
 from lightllm.common.triton_utils.autotuner import autotune
+from lightllm.utils.device_utils import is_maca
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
-
-
-def _is_maca_platform() -> bool:
-    try:
-        from lightllm.utils.envs_utils import get_env_start_args
-
-        return getattr(get_env_start_args(), "hardware_platform", "cuda") == "maca"
-    except Exception:
-        return "metax" in (getattr(torch, "__version__", "") or "").lower()
-
-
-_IS_MACA = _is_maca_platform()
 
 
 @lru_cache(maxsize=1)
@@ -618,7 +607,7 @@ def causal_conv1d_fn(
 
     bias = bias.contiguous() if bias is not None else None
     maca_fwd = None
-    if _IS_MACA:
+    if is_maca():
         from .causal_conv1d_metax import _get_metax_ops
 
         maca_fwd, _ = _get_metax_ops()
@@ -716,7 +705,7 @@ def causal_conv1d_update(
     if activation not in [None, "silu", "swish"]:
         raise NotImplementedError(f"activation must be None, silu, or swish, actual: {activation}")
 
-    if _IS_MACA:
+    if is_maca():
         from .causal_conv1d_metax import _get_metax_ops
 
         _, update = _get_metax_ops()

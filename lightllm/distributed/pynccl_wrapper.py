@@ -48,22 +48,11 @@ from typing import Any, Dict, List, Optional
 
 import torch
 from torch.distributed import ReduceOp
+from lightllm.utils.device_utils import is_maca
 
 import logging
 
 logger = logging.getLogger(__name__)
-
-
-def _is_metax_runtime() -> bool:
-    ver = (getattr(torch, "__version__", "") or "").lower()
-    if "metax" in ver:
-        return True
-    try:
-        from lightllm.utils.envs_utils import get_env_start_args
-
-        return get_env_start_args().hardware_platform == "maca"
-    except Exception:
-        return False
 
 
 def find_nccl_library() -> str:
@@ -79,7 +68,7 @@ def find_nccl_library() -> str:
         logger.info("Found collective lib from LIGHTLLM_NCCL_SO_PATH=%s", so_file)
         return so_file
 
-    if _is_metax_runtime():
+    if is_maca():
         so_file = "libmccl.so"
         logger.info("Found MetaX MCCL library %s", so_file)
         return so_file

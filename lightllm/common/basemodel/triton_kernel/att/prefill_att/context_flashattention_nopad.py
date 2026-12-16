@@ -8,7 +8,7 @@ import math
 import torch.nn.functional as F
 
 from lightllm.platform import get_backend
-from lightllm.utils.device_utils import is_tesla
+from lightllm.utils.device_utils import is_tesla, is_maca
 
 
 def _prefill_block_m(head_dim: int | None = None) -> int:
@@ -23,7 +23,7 @@ def _prefill_block_m(head_dim: int | None = None) -> int:
 
 
 def _prefill_block_n(block_m: int, head_dim: int) -> int:
-    if get_backend().name == "maca":
+    if is_maca():
         if head_dim >= 256:
             return 64
         return max(block_m, min(64, block_m * 2))
@@ -191,7 +191,7 @@ def context_attention_fwd(
     grid = lambda meta: (triton.cdiv(max_input_len, meta["BLOCK_M"]), batch * head, 1)
 
     BLOCK_N = _prefill_block_n(BLOCK_M, Lk)
-    num_warps = 4 if (Lk <= 64 or get_backend().name == "maca") else 8
+    num_warps = 4 if (Lk <= 64 or is_maca()) else 8
     num_stages = 1
 
     if sliding_window == (-1, -1):
@@ -371,7 +371,7 @@ def context_attention_fwd_no_prompt_cache(q, k, v, o, b_start_loc, b_seq_len, ma
 
     grid = (triton.cdiv(max_input_len, BLOCK_M), batch * head, 1)
     BLOCK_N = _prefill_block_n(BLOCK_M, Lk)
-    num_warps = 4 if (Lk <= 64 or get_backend().name == "maca") else 8
+    num_warps = 4 if (Lk <= 64 or is_maca()) else 8
     num_stages = 1
 
     _fwd_kernel_no_prompt_cache[grid](
@@ -710,7 +710,7 @@ def context_attention_fwd_contiguous_kv(
 
     grid = lambda meta: (triton.cdiv(max_q_input_len, meta["BLOCK_M"]), batch * head, 1)
     BLOCK_N = _prefill_block_n(BLOCK_M, Lk)
-    num_warps = 4 if (Lk <= 64 or get_backend().name == "maca") else 8
+    num_warps = 4 if (Lk <= 64 or is_maca()) else 8
     num_stages = 1
 
     _fwd_kernel_contiguous_kv[grid](

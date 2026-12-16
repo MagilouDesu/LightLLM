@@ -516,9 +516,9 @@ def gather_dequant_int8kv(
     grid = (triton.cdiv(n_tokens, block_t), n_kv)
     launch_kwargs = {}
     try:
-        from lightllm.platform import get_backend
+        from lightllm.utils.device_utils import is_maca
 
-        if get_backend().name == "maca":
+        if is_maca():
             launch_kwargs = {"scenario": "mla;cvt_shm_no_pad", "pipeline": "basic"}
     except Exception:
         pass

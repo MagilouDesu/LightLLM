@@ -29,15 +29,6 @@ def _cast_and_square_kernel(
     tl.store(sq + row, acc)
 
 
-def is_maca_mhc() -> bool:
-    try:
-        from lightllm.utils.envs_utils import get_env_start_args
-
-        return getattr(get_env_start_args(), "hardware_platform", "cuda") == "maca"
-    except Exception:
-        return "metax" in (getattr(torch, "__version__", "") or "").lower()
-
-
 @triton.jit
 def _sinkhorn_step_metax(logits):
     logits = logits - tl.max(logits, axis=1)[:, None]
