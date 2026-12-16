@@ -4,19 +4,18 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_size"])
 def _fwd_kernel_scatter(
     next_token_ids,
     req_to_next_token_ids,
     b_req_idx,
     b_mtp_index,
     b_has_out,
-    req_to_next_token_ids_stride,
-    req_to_next_token_ids_stride_1,
+    stride_req,
     num_size,
+    STRIDE_TOKEN: tl.constexpr,
     HAS_OUT_IS_NONE: tl.constexpr,
     BLOCK: tl.constexpr,
-    OLD_VERSION_TRITON: tl.constexpr,
 ):
     block_index = tl.program_id(0)
     block_range = block_index * BLOCK + tl.arange(0, BLOCK)
@@ -28,22 +27,10 @@ def _fwd_kernel_scatter(
 
     if not HAS_OUT_IS_NONE:
         cur_has_out = tl.load(b_has_out + block_range, mask=block_mask, other=False)
-        # Mask must have boolean scalar type on NPU
-        cur_has_out = cur_has_out.to(tl.int1)
-        if OLD_VERSION_TRITON:
-            cur_has_out = cur_has_out != 0
-        tl.store(
-            req_to_next_token_ids + cur_req_idx * req_to_next_token_ids_stride + cur_mtp_index,
-            cur_next_token_id,
-            mask=cur_has_out & block_mask,
-        )
-    else:
-        tl.store(
-            req_to_next_token_ids + cur_req_idx * req_to_next_token_ids_stride + cur_mtp_index,
-            cur_next_token_id,
-            mask=block_mask,
-        )
+        block_mask = block_mask & (cur_has_out != 0)
 
+    offset = cur_req_idx * stride_req + cur_mtp_index * STRIDE_TOKEN
+    tl.store(req_to_next_token_ids + offset, cur_next_token_id, mask=block_mask)
     return
 
 
@@ -78,12 +65,11 @@ def scatter_token(
         b_req_idx=b_req_idx,
         b_mtp_index=b_mtp_index,
         b_has_out=b_has_out,
-        req_to_next_token_ids_stride=req_to_next_token_ids.stride(0),
-        req_to_next_token_ids_stride_1=req_to_next_token_ids.stride(1),
+        stride_req=req_to_next_token_ids.stride(0),
         num_size=batch_size,
+        STRIDE_TOKEN=req_to_next_token_ids.stride(1),
         HAS_OUT_IS_NONE=b_has_out is None,
         BLOCK=BLOCK,
-        OLD_VERSION_TRITON=triton.__version__ < "3.2.0",
         num_warps=num_warps,
         num_stages=1,
     )
@@ -91,26 +77,31 @@ def scatter_token(
 
 
 @triton.jit
+def _load_input_token(table, stride_req, req_ids, mtp_indices, offsets, mask, STRIDE_TOKEN: tl.constexpr):
+    req = tl.load(req_ids + offsets, mask=mask, other=0)
+    step = tl.load(mtp_indices + offsets, mask=mask, other=0)
+    token = tl.load(table + req * stride_req + step * STRIDE_TOKEN, mask=mask, other=0)
+    # 输入用 0 替代 -1，验证仍读取原表。
+    return tl.where(token == -1, 0, token)
+
+
+@triton.jit(do_not_specialize=["num_size"])
 def _fwd_kernel_gather(
     req_to_next_token_ids,
-    req_to_next_token_ids_stride,
-    req_to_next_token_ids_stride_1,
+    stride_req,
     output,
     b_req_idx,
     b_mtp_index,
     num_size,
+    STRIDE_TOKEN: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     block_index = tl.program_id(0)
     block_range = block_index * BLOCK + tl.arange(0, BLOCK)
     block_mask = block_range < num_size
-    cur_req_idx = tl.load(b_req_idx + block_range, mask=block_mask, other=0)
-    cur_mtp_index = tl.load(b_mtp_index + block_range, mask=block_mask, other=0)
-    cur_next_token_id = tl.load(
-        req_to_next_token_ids + cur_req_idx * req_to_next_token_ids_stride + cur_mtp_index, mask=block_mask
+    cur_next_token_id = _load_input_token(
+        req_to_next_token_ids, stride_req, b_req_idx, b_mtp_index, block_range, block_mask, STRIDE_TOKEN
     )
-    # 输入用 0 替代 -1，验证仍读取原表。
-    cur_next_token_id = tl.where(cur_next_token_id == -1, 0, cur_next_token_id)
     tl.store(output + block_range, cur_next_token_id, mask=block_mask)
     return
 
@@ -132,12 +123,12 @@ def gather_token(req_to_next_token_ids: torch.Tensor, b_req_idx: torch.Tensor, b
     num_warps = 1
     _fwd_kernel_gather[grid](
         req_to_next_token_ids=req_to_next_token_ids,
-        req_to_next_token_ids_stride=req_to_next_token_ids.stride(0),
-        req_to_next_token_ids_stride_1=req_to_next_token_ids.stride(1),
+        stride_req=req_to_next_token_ids.stride(0),
         output=output,
         b_req_idx=b_req_idx,
         b_mtp_index=b_mtp_index,
         num_size=batch_size,
+        STRIDE_TOKEN=req_to_next_token_ids.stride(1),
         BLOCK=BLOCK,
         num_warps=num_warps,
         num_stages=1,
@@ -149,29 +140,24 @@ def gather_token(req_to_next_token_ids: torch.Tensor, b_req_idx: torch.Tensor, b
 def _fwd_kernel_gather_prefill_decode_mixed(
     input_ids,
     req_to_next_token_ids,
-    req_to_next_token_ids_stride,
-    req_to_next_token_ids_stride_1,
+    stride_req,
     b_req_idx,
     b_mtp_index,
     b_is_decode_req,
     b_prefill_start_loc,
     num_size,
+    STRIDE_TOKEN: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     block_index = tl.program_id(0)
     block_range = block_index * BLOCK + tl.arange(0, BLOCK)
     block_mask = block_range < num_size
-    cur_req_idx = tl.load(b_req_idx + block_range, mask=block_mask, other=0)
-    cur_mtp_index = tl.load(b_mtp_index + block_range, mask=block_mask, other=0)
-    cur_next_token_id = tl.load(
-        req_to_next_token_ids + cur_req_idx * req_to_next_token_ids_stride + cur_mtp_index, mask=block_mask
+    cur_next_token_id = _load_input_token(
+        req_to_next_token_ids, stride_req, b_req_idx, b_mtp_index, block_range, block_mask, STRIDE_TOKEN
     )
-    cur_next_token_id = tl.where(cur_next_token_id == -1, 0, cur_next_token_id)
-    # Maca: mask must be boolean scalar type
     cur_is_decode_req = tl.load(b_is_decode_req + block_range, mask=block_mask, other=0)
-    cur_is_decode_req = (cur_is_decode_req != 0).to(tl.int1)
     cur_prefill_start_loc = tl.load(b_prefill_start_loc + block_range, mask=block_mask, other=0)
-    store_mask = block_mask & cur_is_decode_req
+    store_mask = block_mask & (cur_is_decode_req != 0)
     tl.store(input_ids + cur_prefill_start_loc, cur_next_token_id, mask=store_mask)
     return
 
@@ -203,13 +189,13 @@ def gather_token_prefill_decode_mixed(
     _fwd_kernel_gather_prefill_decode_mixed[grid](
         input_ids=input_ids,
         req_to_next_token_ids=req_to_next_token_ids,
-        req_to_next_token_ids_stride=req_to_next_token_ids.stride(0),
-        req_to_next_token_ids_stride_1=req_to_next_token_ids.stride(1),
+        stride_req=req_to_next_token_ids.stride(0),
         b_req_idx=b_req_idx,
         b_mtp_index=b_mtp_index,
         b_is_decode_req=b_is_decode_req,
         b_prefill_start_loc=b_prefill_start_loc,
         num_size=batch_size,
+        STRIDE_TOKEN=req_to_next_token_ids.stride(1),
         BLOCK=BLOCK,
         num_warps=num_warps,
         num_stages=1,

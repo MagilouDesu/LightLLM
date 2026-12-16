@@ -95,16 +95,17 @@ def build_mtp_shared_group_markers(b_req_idx: torch.Tensor, hold_req_id: int) ->
     return b_mark_mtp_shared_group
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["verify_batch_size"])
 def _fwd_kernel_mtp_verify(
     req_to_next_token_ids,
-    req_to_next_token_ids_stride,
+    stride_req,
     new_next_token_ids,
     mtp_accept_len,
     b_req_mtp_start_loc,
     b_req_idx,
     accepted_index,
     verify_batch_size,
+    STRIDE_TOKEN: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     cur_index = tl.program_id(0)
@@ -123,7 +124,7 @@ def _fwd_kernel_mtp_verify(
     req_offset = req_start_loc + offset
 
     cur_next_token_id = tl.load(
-        req_to_next_token_ids + cur_req_idx * req_to_next_token_ids_stride + offset + 1,
+        req_to_next_token_ids + cur_req_idx * stride_req + (offset + 1) * STRIDE_TOKEN,
         mask=offset + 1 < req_mtp_num,
         other=-1,
     )
@@ -170,13 +171,14 @@ def mtp_verify(
     num_warps = 1
     _fwd_kernel_mtp_verify[grid](
         req_to_next_token_ids=req_to_next_token_ids,
-        req_to_next_token_ids_stride=req_to_next_token_ids.stride(0),
+        stride_req=req_to_next_token_ids.stride(0),
         new_next_token_ids=new_next_token_ids,
         mtp_accept_len=mtp_accept_len,
         b_req_mtp_start_loc=b_req_mtp_start_loc,
         b_req_idx=b_req_idx,
         accepted_index=accepted_index,
         verify_batch_size=verify_batch_size,
+        STRIDE_TOKEN=req_to_next_token_ids.stride(1),
         BLOCK_SIZE=BLOCK_SIZE,
         num_warps=num_warps,
         num_stages=1,
@@ -187,7 +189,7 @@ def mtp_verify(
 @triton.jit
 def _fwd_kernel_mtp_scatter_next_token_ids(
     req_to_next_token_ids,
-    req_to_next_token_ids_stride,
+    stride_req,
     target_next_token_ids,
     draft_token_ids,
     draft_token_ids_stride,
@@ -200,6 +202,7 @@ def _fwd_kernel_mtp_scatter_next_token_ids(
     b_req_idx,
     draft_step,
     verify_width,
+    STRIDE_TOKEN: tl.constexpr,
     HAS_NEXT_TOKEN_SCORES: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -214,7 +217,7 @@ def _fwd_kernel_mtp_scatter_next_token_ids(
     # 第 0 列写入当前请求最终接受位置对应的 target token。
     target_token_id = tl.load(target_next_token_ids + selected_row)
     tl.store(
-        req_to_next_token_ids + cur_req_idx * req_to_next_token_ids_stride,
+        req_to_next_token_ids + cur_req_idx * stride_req,
         target_token_id,
     )
 
@@ -225,7 +228,7 @@ def _fwd_kernel_mtp_scatter_next_token_ids(
         other=1,
     )
     tl.store(
-        req_to_next_token_ids + cur_req_idx * req_to_next_token_ids_stride + offset + 1,
+        req_to_next_token_ids + cur_req_idx * stride_req + (offset + 1) * STRIDE_TOKEN,
         draft_token_id,
         mask=offset + 1 < verify_width,
     )
@@ -269,40 +272,36 @@ def mtp_scatter_next_token_ids(
     draft_step = draft_token_ids.shape[1]
     assert draft_token_ids.shape[0] == num_reqs
     assert draft_step < verify_width
-    if req_to_next_token_scores is not None:
+    has_next_token_scores = req_to_next_token_scores is not None
+    if has_next_token_scores:
         assert schedule_scores is not None
         assert schedule_scores.shape == draft_token_ids.shape
-
-    HAS_NEXT_TOKEN_SCORES = req_to_next_token_scores is not None
-    # Triton launch arguments cannot be None; static verification uses an unused placeholder.
-    req_to_next_token_scores_arg = (
-        req_to_next_token_scores if req_to_next_token_scores is not None else req_to_next_token_ids
-    )
-    req_to_next_token_scores_stride = (
-        req_to_next_token_scores.stride(0) if req_to_next_token_scores is not None else req_to_next_token_ids.stride(0)
-    )
-    has_schedule_scores = schedule_scores is not None and schedule_scores.numel() > 0
-    schedule_scores_arg = schedule_scores if has_schedule_scores else req_to_next_token_scores_arg
-    schedule_scores_stride = schedule_scores.stride(0) if has_schedule_scores else 0
+        # 零步草稿无需读取调度分数，用非空表占位。
+        if draft_step == 0:
+            schedule_scores = req_to_next_token_scores
+    else:
+        # 固定验证不读写分数，复用 token 表占位。
+        req_to_next_token_scores = schedule_scores = req_to_next_token_ids
 
     grid = (num_reqs,)
     num_warps = 1
     _fwd_kernel_mtp_scatter_next_token_ids[grid](
         req_to_next_token_ids=req_to_next_token_ids,
-        req_to_next_token_ids_stride=req_to_next_token_ids.stride(0),
+        stride_req=req_to_next_token_ids.stride(0),
         target_next_token_ids=target_next_token_ids,
         draft_token_ids=draft_token_ids,
         draft_token_ids_stride=draft_token_ids.stride(0),
-        req_to_next_token_scores=req_to_next_token_scores_arg,
-        req_to_next_token_scores_stride=req_to_next_token_scores_stride,
-        schedule_scores=schedule_scores_arg,
-        schedule_scores_stride=schedule_scores_stride,
+        req_to_next_token_scores=req_to_next_token_scores,
+        req_to_next_token_scores_stride=req_to_next_token_scores.stride(0),
+        schedule_scores=schedule_scores,
+        schedule_scores_stride=schedule_scores.stride(0),
         mtp_accept_len=mtp_accept_len,
         b_req_mtp_start_loc=b_req_mtp_start_loc,
         b_req_idx=b_req_idx,
         draft_step=draft_step,
         verify_width=verify_width,
-        HAS_NEXT_TOKEN_SCORES=HAS_NEXT_TOKEN_SCORES,
+        STRIDE_TOKEN=req_to_next_token_ids.stride(1),
+        HAS_NEXT_TOKEN_SCORES=has_next_token_scores,
         BLOCK_SIZE=BLOCK_SIZE,
         num_warps=num_warps,
         num_stages=1,
@@ -313,8 +312,7 @@ def mtp_scatter_next_token_ids(
 def _fwd_kernel_gen_b_req_mtp_start_loc(
     b_mtp_index,
     b_req_mtp_start_loc,
-    num_reqs: tl.constexpr,
-    batch_size: tl.constexpr,
+    batch_size,
     BLOCK_SIZE: tl.constexpr,
 ):
     offset = tl.arange(0, BLOCK_SIZE)
@@ -327,21 +325,20 @@ def _fwd_kernel_gen_b_req_mtp_start_loc(
 
 def gen_b_req_mtp_start_loc(b_mtp_index: torch.Tensor, num_reqs: int):
     b_req_mtp_start_loc = torch.empty((num_reqs,), dtype=torch.int32, device=b_mtp_index.device)
-    BLOCK_SIZE = triton.next_power_of_2(b_mtp_index.shape[0])
+    block_size = triton.next_power_of_2(b_mtp_index.shape[0])
     batch_size = b_mtp_index.shape[0]
     grid = (1,)
     _fwd_kernel_gen_b_req_mtp_start_loc[grid](
         b_mtp_index=b_mtp_index,
         b_req_mtp_start_loc=b_req_mtp_start_loc,
-        num_reqs=num_reqs,
         batch_size=batch_size,
-        BLOCK_SIZE=BLOCK_SIZE,
+        BLOCK_SIZE=block_size,
         num_warps=8,
     )
     return b_req_mtp_start_loc
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["req_mtp_all_num"])
 def _fwd_kernel_linear_att_mtp_state_index_update(
     req_to_mtp_state_index,
     b_req_mtp_start_loc,
