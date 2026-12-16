@@ -1,15 +1,15 @@
 {
   "1": {
-    "num_warps": 4
+    "num_warps": 1
   },
   "1024": {
     "num_warps": 1
   },
   "128": {
-    "num_warps": 4
+    "num_warps": 1
   },
   "16": {
-    "num_warps": 4
+    "num_warps": 1
   },
   "16384": {
     "num_warps": 1
@@ -18,24 +18,24 @@
     "num_warps": 1
   },
   "256": {
-    "num_warps": 4
+    "num_warps": 1
   },
   "32": {
-    "num_warps": 4
+    "num_warps": 1
   },
   "4": {
-    "num_warps": 8
+    "num_warps": 1
   },
   "4096": {
     "num_warps": 1
   },
   "64": {
-    "num_warps": 4
+    "num_warps": 1
   },
   "8": {
-    "num_warps": 2
+    "num_warps": 1
   },
   "8192": {
-    "num_warps": 2
+    "num_warps": 1
   }
 }

@@ -100,11 +100,12 @@ def _kkt_num_stages():
 
 
 def _get_chunk_scaled_dot_kkt_configs():
+    stages = _kkt_num_stages()
     return [
         {"BK": BK, "num_warps": num_warps, "num_stages": num_stages}
         for BK in [32, 64, 128]
         for num_warps in [2, 4, 8]
-        for num_stages in _kkt_num_stages()
+        for num_stages in stages
     ]
 
 

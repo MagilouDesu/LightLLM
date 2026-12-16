@@ -17,19 +17,9 @@ import triton.language as tl
 
 from .index import prepare_chunk_indices
 from .op import exp, safe_exp
-from .utils import FLA_GDN_FIX_BT, check_shared_mem, is_nvidia_hopper
+from .utils import FLA_GDN_FIX_BT, is_nvidia_hopper, low_shared_mem
 from lightllm.common.triton_utils.autotuner import autotune
 from lightllm.utils.device_utils import is_maca
-
-
-def _low_shared_mem() -> bool:
-    if is_maca():
-        return True
-    return not check_shared_mem()
-
-
-BKV_LIST = [16, 32] if _low_shared_mem() else ([64, 128] if check_shared_mem() else [32, 64])
-NUM_WARPS = [2, 4] if (is_nvidia_hopper or _low_shared_mem()) else [2, 4, 8]
 
 
 @triton.heuristics(
@@ -129,13 +119,16 @@ def chunk_fwd_kernel_o(
 
 
 def _get_chunk_o_configs():
-    stages = [1] if _low_shared_mem() else [2, 3, 4]
-    bv_list = [*BKV_LIST, 64] if is_maca() else BKV_LIST
+    low_mem = low_shared_mem()
+    bk_list = [16, 32] if low_mem else [64, 128]
+    bv_list = [*bk_list, 64] if is_maca() else bk_list
+    warps = [2, 4] if is_nvidia_hopper or low_mem else [2, 4, 8]
+    stages = [1] if low_mem else [2, 3, 4]
     return [
         {"BK": BK, "BV": BV, "num_warps": num_warps, "num_stages": num_stages}
-        for BK in BKV_LIST
+        for BK in bk_list
         for BV in bv_list
-        for num_warps in NUM_WARPS
+        for num_warps in warps
         for num_stages in stages
     ]
 
@@ -186,7 +179,7 @@ def chunk_fwd_o(
 
     # Extract config parameters
     if run_config is None:
-        if _low_shared_mem():
+        if low_shared_mem():
             run_config = {"BK": 32, "BV": 32, "num_warps": 2, "num_stages": 1}
         else:
             run_config = {"BK": 64, "BV": 64, "num_warps": 2, "num_stages": 2}

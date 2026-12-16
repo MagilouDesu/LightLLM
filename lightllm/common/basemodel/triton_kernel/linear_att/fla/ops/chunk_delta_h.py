@@ -15,17 +15,11 @@ import triton.language as tl
 
 from .index import prepare_chunk_indices, prepare_chunk_offsets
 from .op import exp, safe_exp
-from .utils import check_shared_mem
+from .utils import low_shared_mem
 from lightllm.common.triton_utils.autotuner import autotune
 from lightllm.utils.device_utils import is_maca
 
 NUM_WARPS = [2, 4, 8, 16]
-
-
-def _low_shared_mem() -> bool:
-    if is_maca():
-        return True
-    return not check_shared_mem()
 
 
 @triton.heuristics(
@@ -235,7 +229,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 
 
 def _get_chunk_delta_h_configs():
-    if _low_shared_mem():
+    if low_shared_mem():
         return [
             {"BV": BV, "num_warps": num_warps, "num_stages": 1}
             for num_warps in [2, 4]
@@ -314,7 +308,7 @@ def chunk_gated_delta_rule_fwd_h(
 
     # Extract config parameters
     if run_config is None:
-        if _low_shared_mem():
+        if low_shared_mem():
             run_config = {"BV": 32, "num_warps": 2, "num_stages": 1}
         else:
             run_config = {"BV": 64, "num_warps": 2, "num_stages": 2}

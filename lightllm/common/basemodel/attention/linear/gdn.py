@@ -4,10 +4,12 @@ from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING
 from ..base_att import BaseAttBackend, BasePrefillAttState, BaseDecodeAttState, AttControl
 from lightllm.utils.envs_utils import get_env_start_args
-from lightllm.common.basemodel.triton_kernel.linear_att.causal_conv1d import causal_conv1d_fn
+from lightllm.utils.device_utils import is_maca
+from lightllm.common.basemodel.triton_kernel.linear_att.causal_conv1d import _conv_state_feat_last, causal_conv1d_fn
 from lightllm.common.basemodel.triton_kernel.linear_att.fused_gdn_gating import fused_gdn_gating
 from lightllm.common.basemodel.triton_kernel.linear_att.gdn_decode_pack import conv_pack_gdn_decode_inputs
 from lightllm.common.basemodel.triton_kernel.linear_att.mtp_fused_recurrent import (
+    compact_state_fits,
     mtp_fused_recurrent_gated_delta_rule,
 )
 from lightllm.common.basemodel.triton_kernel.linear_att.mtp_state_params import (
@@ -16,6 +18,7 @@ from lightllm.common.basemodel.triton_kernel.linear_att.mtp_state_params import 
 from lightllm.common.basemodel.triton_kernel.linear_att.fla.ops import (
     fused_recurrent_gated_delta_rule,
 )
+from lightllm.common.basemodel.triton_kernel.linear_att.fla.ops.index import chunk_layout
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.basemodel import TpPartBaseModel
@@ -35,8 +38,8 @@ class LinearAttBackend(BaseAttBackend, ABC):
         pass
 
     def _init_linear_layer_metadata(self, network_config, tp_world_size):
-
-        self.mtp_step = get_env_start_args().mtp_step
+        start_args = get_env_start_args()
+        self.mtp_step = start_args.mtp_step
 
         # Linear attention specific dimensions
         self.num_v_heads = network_config["linear_num_value_heads"]
@@ -56,13 +59,21 @@ class LinearAttBackend(BaseAttBackend, ABC):
         self.tp_key_dim = self.key_dim // tp_world_size
         self.tp_value_dim = self.value_dim // tp_world_size
 
+        assert self.num_k_heads % tp_world_size == 0, "num_k_heads must be divisible by tp_world_size"
         assert self.num_v_heads % self.num_k_heads == 0, "num_v_heads must be divisible by num_k_heads"
         self.num_v_heads_per_k_head = self.num_v_heads // self.num_k_heads
 
         # SSM state dtype optimization
         ssm_dtype_dict = {"bfloat16": torch.bfloat16, "float32": torch.float32}
-        start_args = get_env_start_args()
         self.ssm_state_dtype = ssm_dtype_dict.get(start_args.linear_att_ssm_data_type, torch.bfloat16)
+        # 主模型固定步数验证时，槽 0 存完整状态，其余槽存增量。
+        self.compact_mtp_state = (
+            is_maca()
+            and not self.model.is_mtp_draft_model
+            and not start_args.mtp_dynamic_verify
+            and self.ssm_state_dtype == torch.float32
+            and compact_state_fits(self.head_k_dim, self.head_v_dim, self.num_v_heads_per_k_head)
+        )
 
         return
 
@@ -112,6 +123,7 @@ class LinearAttPrefillAttState(BasePrefillAttState):
 
     b_conv_buffer_idx: torch.Tensor = None
     b_ssm_buffer_idx: torch.Tensor = None
+    has_initial_state: torch.Tensor = None
 
     def init_state(self):
         backend: LinearAttBackend = self.backend
@@ -121,6 +133,10 @@ class LinearAttPrefillAttState(BasePrefillAttState):
         # 才能读到这里按当前 batch（含 token padding 后的 dummy request）更新的索引。
         self.b_conv_buffer_idx = self.infer_state.b_req_idx
         self.b_ssm_buffer_idx = self.infer_state.b_req_idx * (mtp_step + 1)
+        self.has_initial_state = self.infer_state.b_ready_cache_len > 0
+        lengths = getattr(self.infer_state, "prefill_q_lengths", None)
+        if lengths is not None:
+            chunk_layout(self.infer_state.b1_cu_q_seq_len).lengths = lengths
         return
 
     def prefill_att(
@@ -141,11 +157,10 @@ class LinearAttPrefillAttState(BasePrefillAttState):
         backend: LinearAttBackend = self.backend
 
         conv_states, ssm_states = self.infer_state.req_manager.get_mamba_cache(layer_num)
-        # 在开启了mtp的时候，conv 状态的最后一维可能存在冗余的部分，需要进行切片对齐。
-        # prefill 模式下，使用不到这几个维度，所以需要扣除掉，
+        # Prefill 只读写已提交的卷积窗口。
         if backend.mtp_step > 0:
             conv_dim = backend.tp_key_dim * 2 + backend.tp_value_dim
-            if conv_states.shape[-1] == conv_dim:
+            if _conv_state_feat_last(conv_states, conv_dim):
                 conv_states = conv_states[:, : backend.conv_kernel_dim - 1, :]
             else:
                 conv_states = conv_states[:, :, : -backend.mtp_step]
@@ -175,9 +190,10 @@ class LinearAttPrefillAttState(BasePrefillAttState):
             bias=layer_weight.linear_conv1d.bias,
             query_start_loc=infer_state.b1_cu_q_seq_len,
             cache_indices=self.b_conv_buffer_idx,
-            has_initial_state=infer_state.b_ready_cache_len > 0,
+            has_initial_state=self.has_initial_state,
             conv_states=conv_states,
             activation=backend.activation,
+            max_q_seq_len=getattr(infer_state, "max_q_seq_len", None),
         )
         mixed_qkv = out_tensor.transpose(0, 1)
 
@@ -306,9 +322,9 @@ class LinearAttDecodeAttState(BaseDecodeAttState):
             dtype=self.infer_state.b_req_idx.dtype,
         ).view(1, state_capacity)
         self.b_ssm_buffer_idx = b_ssm_buffer_start_idx + state_offsets
-        self.b_accepted_ssm_state_indices = (
-            b_ssm_buffer_start_idx[:, 0] + self.b_num_accepted_tokens - 1
-        )
+        # NPU 和 CPU 参考实现需要显式槽位，GPU 内核自行计算。
+        if self.infer_state.b_req_idx.device.type in ("npu", "cpu"):
+            self.b_accepted_ssm_state_indices = b_ssm_buffer_start_idx[:, 0] + self.b_num_accepted_tokens - 1
 
     def decode_att(
         self,
@@ -455,6 +471,7 @@ class LinearAttDecodeAttState(BaseDecodeAttState):
             activation=backend.activation,
             conv_state_indices=self.b_conv_buffer_idx,
             num_accepted_tokens=self.b_num_accepted_tokens,
+            fixed_maca=backend.compact_mtp_state,
             query_start_loc=cu_seqlens_q,
         )
 
@@ -472,6 +489,8 @@ class LinearAttDecodeAttState(BaseDecodeAttState):
             cu_seqlens=cu_seqlens_q,
             ssm_state_indices=self.b_ssm_buffer_idx,
             ssm_state_write_indices=self.b_ssm_buffer_idx,
+            compact_state=backend.compact_mtp_state,
+            contiguous_slots=backend.compact_mtp_state,
             num_accepted_tokens=self.b_num_accepted_tokens,
             A_log=layer_weight.linear_A_log.weight,
             dt_bias=layer_weight.linear_dt_bias.weight,

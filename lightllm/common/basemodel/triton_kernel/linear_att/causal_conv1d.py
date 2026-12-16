@@ -57,7 +57,10 @@ def _host_has_init_list(has_initial_state, batch: int):
 
 
 def _conv_state_feat_last(conv_states: torch.Tensor, dim: int) -> bool:
-    return conv_states is not None and conv_states.shape[-1] == dim
+    # 方阵无法靠末维识别布局，按缓存分配规则区分。
+    return conv_states is not None and conv_states.shape[-1] == dim and (
+        conv_states.shape[-2] != dim or conv_states.device.type in ("mlu", "npu")
+    )
 
 
 def _load_conv_window(conv_states: torch.Tensor, idx: int, state_len: int, dim: int):
@@ -430,6 +433,7 @@ def _causal_conv1d_fn_triton(
     has_initial_state: Optional[torch.Tensor],
     conv_states: torch.Tensor,
     pad_slot_id: int,
+    max_q_seq_len: Optional[int] = None,
     run_config=None,
 ) -> torch.Tensor:
     dim = x.shape[0]
@@ -443,10 +447,13 @@ def _causal_conv1d_fn_triton(
 
     out = torch.empty_like(x)
 
-    if torch.cuda.is_current_stream_capturing() or nseq <= 1 or total < 8192:
-        time_tokens = total
-    else:
-        time_tokens = int((query_start_loc[1:] - query_start_loc[:-1]).max().item())
+    # 捕图后各请求长度可变，按总长度保留足够的时间块。
+    time_tokens = total
+    if nseq > 1 and not torch.cuda.is_current_stream_capturing():
+        if max_q_seq_len is not None:
+            time_tokens = max_q_seq_len
+        elif total >= 8192:
+            time_tokens = int((query_start_loc[1:] - query_start_loc[:-1]).max().item())
     grid = (
         nseq,
         triton.cdiv(max(time_tokens, 0), _TRITON_CONV_BLOCK_T),
@@ -487,6 +494,7 @@ def causal_conv1d_fn(
     conv_states: Optional[torch.Tensor] = None,
     activation: Optional[str] = "silu",
     pad_slot_id: int = -1,
+    max_q_seq_len: Optional[int] = None,
     **kwargs,
 ):
     """
@@ -508,6 +516,7 @@ def causal_conv1d_fn(
     conv_states: (...,dim,width - 1) itype
         updated inplace if provided
     activation: either None or "silu" or "swish"
+    max_q_seq_len: CPU 侧当前批次的最大查询长度，供变长卷积确定网格大小。
     pad_slot_id: int
             if cache_indices is passed, lets the kernel identify padded
             entries that will not be processed,
@@ -537,6 +546,7 @@ def causal_conv1d_fn(
         conv_states,
         activation,
         pad_slot_id,
+        max_q_seq_len=max_q_seq_len,
     )
 
 
@@ -550,6 +560,7 @@ def _causal_conv1d_fn_default(
     conv_states,
     activation,
     pad_slot_id,
+    max_q_seq_len=None,
 ):
     fwd, _ = _get_sgl_ops()
     if fwd is None and _triton_varlen_supported(
@@ -564,6 +575,7 @@ def _causal_conv1d_fn_default(
             has_initial_state,
             conv_states,
             pad_slot_id,
+            max_q_seq_len=max_q_seq_len,
         )
 
     if x.stride(-1) != 1:

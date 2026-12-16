@@ -2,7 +2,10 @@ import torch
 import triton
 import triton.language as tl
 
-from lightllm.common.basemodel.triton_kernel.linear_att.causal_conv1d import _causal_conv1d_update_pytorch
+from lightllm.common.basemodel.triton_kernel.linear_att.causal_conv1d import (
+    _causal_conv1d_update_pytorch,
+    _conv_state_feat_last,
+)
 from lightllm.common.basemodel.triton_kernel.linear_att.gdn_decode_npu import (
     conv_pack_gdn_decode_inputs_npu,
     conv_pack_gdn_decode_inputs_npu_contig,
@@ -176,7 +179,7 @@ def conv_pack_gdn_decode_inputs(
 
     assert conv_size >= 2, f"conv kernel size must be at least 2, got {conv_size}"
     assert mixed_qkv.shape[1] == conv_dim, f"mixed_qkv shape mismatch: {mixed_qkv.shape[1]} != {conv_dim}"
-    feat_last = conv_state.shape[-1] == conv_dim
+    feat_last = _conv_state_feat_last(conv_state, conv_dim)
     kernel_major_weight = conv_weight.shape[0] == conv_size and conv_weight.shape[1] == conv_dim
     if not (feat_last and kernel_major_weight):
         assert conv_weight.shape[0] == conv_dim, f"conv_weight shape mismatch: {conv_weight.shape[0]} != {conv_dim}"

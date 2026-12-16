@@ -4,7 +4,7 @@
     "num_warps": 4
   },
   "1024": {
-    "num_stages": 3,
+    "num_stages": 1,
     "num_warps": 4
   },
   "128": {
@@ -20,7 +20,7 @@
     "num_warps": 2
   },
   "2048": {
-    "num_stages": 3,
+    "num_stages": 1,
     "num_warps": 2
   },
   "256": {
@@ -36,7 +36,7 @@
     "num_warps": 4
   },
   "4096": {
-    "num_stages": 3,
+    "num_stages": 1,
     "num_warps": 2
   },
   "64": {
@@ -44,11 +44,11 @@
     "num_warps": 4
   },
   "8": {
-    "num_stages": 2,
+    "num_stages": 1,
     "num_warps": 4
   },
   "8192": {
-    "num_stages": 3,
+    "num_stages": 1,
     "num_warps": 2
   }
 }

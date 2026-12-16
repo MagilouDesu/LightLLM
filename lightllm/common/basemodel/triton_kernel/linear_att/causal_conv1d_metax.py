@@ -16,12 +16,13 @@ logger = init_logger(__name__)
 @lru_cache(maxsize=1)
 def _get_metax_ops():
     try:
-        from causal_conv1d import causal_conv1d_fn, causal_conv1d_update
+        import causal_conv1d
     except ImportError:
         logger.info("MetaX causal_conv1d kernels are unavailable. Using the default implementation.")
         return None, None
 
-    return causal_conv1d_fn, causal_conv1d_update
+    # 部分版本只提供预填充算子。
+    return getattr(causal_conv1d, "causal_conv1d_fn", None), getattr(causal_conv1d, "causal_conv1d_update", None)
 
 
 def _to_channel_last(x: torch.Tensor) -> torch.Tensor:
@@ -74,6 +75,7 @@ def causal_conv1d_fn_metax(
     conv_states: Optional[torch.Tensor] = None,
     activation: Optional[str] = "silu",
     pad_slot_id: int = -1,
+    max_q_seq_len: Optional[int] = None,
 ):
     fwd, _ = _get_metax_ops()
     if fwd is None:
@@ -87,6 +89,7 @@ def causal_conv1d_fn_metax(
             conv_states,
             activation,
             pad_slot_id,
+            max_q_seq_len=max_q_seq_len,
         )
 
     if x.stride(-1) != 1:

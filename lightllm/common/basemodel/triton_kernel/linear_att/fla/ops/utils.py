@@ -19,6 +19,8 @@ import torch
 
 import triton
 
+from lightllm.utils.device_utils import is_maca
+
 logger = logging.getLogger(__name__)
 
 COMPILER_MODE = os.getenv("FLA_COMPILER_MODE") == "1"
@@ -181,3 +183,7 @@ def check_shared_mem(arch: str = "none", tensor_idx: int = 0) -> bool:
         return max_shared_memory >= Backend.get_shared_memory(arch)
     except Exception:
         return False
+
+
+def low_shared_mem() -> bool:
+    return is_maca() or not check_shared_mem()

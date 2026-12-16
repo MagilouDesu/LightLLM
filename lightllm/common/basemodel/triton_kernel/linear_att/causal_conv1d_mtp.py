@@ -23,6 +23,8 @@ import torch
 import triton
 import triton.language as tl
 
+from lightllm.common.basemodel.triton_kernel.linear_att.causal_conv1d import _conv_state_feat_last
+
 
 @triton.jit()
 def _causal_conv1d_update_kernel(
@@ -48,6 +50,8 @@ def _causal_conv1d_update_kernel(
     stride_conv_state_dim: tl.constexpr,
     stride_conv_state_tok: tl.constexpr,
     stride_state_indices: tl.constexpr,
+    stride_accepted: tl.constexpr,
+    stride_query_start: tl.constexpr,
     stride_o_dim: tl.constexpr,
     stride_o_token: tl.constexpr,
     # others
@@ -79,8 +83,8 @@ def _causal_conv1d_update_kernel(
         # padded entry — nothing to do
         return
 
-    query_start_index = tl.load(query_start_loc_ptr + idx_seq).to(tl.int64)
-    query_end_index = tl.load(query_start_loc_ptr + (idx_seq + 1)).to(tl.int64)
+    query_start_index = tl.load(query_start_loc_ptr + idx_seq * stride_query_start).to(tl.int64)
+    query_end_index = tl.load(query_start_loc_ptr + (idx_seq + 1) * stride_query_start).to(tl.int64)
     seqlen = query_end_index - query_start_index
 
     if query_start_index == query_end_index:
@@ -99,7 +103,7 @@ def _causal_conv1d_update_kernel(
     # - accept 1 tokens: [history2, ..., historyM, draft1]
     # - accept 2 tokens: [history3, ..., historyM, draft1, draft2]
     # - and so on.
-    conv_state_token_offset = tl.load(num_accepted_tokens_ptr + idx_seq).to(tl.int64) - 1
+    conv_state_token_offset = tl.load(num_accepted_tokens_ptr + idx_seq * stride_accepted).to(tl.int64) - 1
     mask_w = idx_feats < dim
 
     # STEP 1: load initial history columns from conv_state
@@ -303,6 +307,99 @@ def _causal_conv1d_update_kernel(
         tl.store(o_ptrs, acc, mask=mask_1d)
 
 
+@triton.jit
+def _fixed_maca_conv(
+    X, Weight, Bias, State, Ids, Accepted,
+    ROW: tl.constexpr, SLOT: tl.constexpr, STATE_ROW: tl.constexpr,
+    ID_STRIDE: tl.constexpr, ACCEPTED_STRIDE: tl.constexpr, PAD_SLOT: tl.constexpr,
+    W_DIM: tl.constexpr, W_TAP: tl.constexpr, PACKED: tl.constexpr, SILU: tl.constexpr,
+    DIM: tl.constexpr, WIDTH: tl.constexpr, ROWS: tl.constexpr, BLOCK: tl.constexpr,
+):
+    seq = tl.program_id(0)
+    slot = tl.load(Ids + seq * ID_STRIDE)
+    if slot == PAD_SLOT:
+        return
+    offset = tl.load(Accepted + seq * ACCEPTED_STRIDE) - 1
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = None
+    if DIM % BLOCK:
+        mask = col < DIM
+    src = X + seq * ROWS * ROW + col
+    state = State + slot.to(tl.int64) * SLOT + col
+
+    # 从近到远读取历史，窗口宽度在编译时确定。
+    end = state + (offset + WIDTH - 1) * STATE_ROW
+    h1 = tl.load(end - STATE_ROW, mask)
+    if WIDTH >= 3:
+        h2 = tl.load(end - 2 * STATE_ROW, mask)
+    if WIDTH >= 4:
+        h3 = tl.load(end - 3 * STATE_ROW, mask)
+    if WIDTH >= 5:
+        h4 = tl.load(end - 4 * STATE_ROW, mask)
+    if WIDTH >= 6:
+        h5 = tl.load(end - 5 * STATE_ROW, mask)
+
+    if PACKED:
+        # 宽度 4 的 BF16 权重可用两次对齐读取。
+        ptr = (Weight + col * 4).to(tl.pointer_type(tl.uint32))
+        lo = tl.load(ptr, mask)
+        hi = tl.load(ptr + 1, mask)
+        w3 = lo.to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+        w2 = (lo >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+        w1 = hi.to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+        w0 = (hi >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+    else:
+        last = Weight + col * W_DIM + (WIDTH - 1) * W_TAP
+        w0 = tl.load(last, mask).to(tl.float32)
+        w1 = tl.load(last - W_TAP, mask).to(tl.float32)
+        if WIDTH >= 3:
+            w2 = tl.load(last - 2 * W_TAP, mask).to(tl.float32)
+        if WIDTH >= 4:
+            w3 = tl.load(last - 3 * W_TAP, mask).to(tl.float32)
+        if WIDTH >= 5:
+            w4 = tl.load(last - 4 * W_TAP, mask).to(tl.float32)
+        if WIDTH >= 6:
+            w5 = tl.load(last - 5 * W_TAP, mask).to(tl.float32)
+
+    initial = tl.zeros((BLOCK,), dtype=tl.float32)
+    if Bias is not None:
+        initial = tl.load(Bias + col, mask).to(tl.float32)
+
+    # 下轮至少接受一个 token，保留最近 WIDTH - 2 行历史。
+    tail = state + (WIDTH - 2) * STATE_ROW
+    if WIDTH >= 3:
+        tl.store(tail - STATE_ROW, h1, mask)
+    if WIDTH >= 4:
+        tl.store(tail - 2 * STATE_ROW, h2, mask)
+    if WIDTH >= 5:
+        tl.store(tail - 3 * STATE_ROW, h3, mask)
+    if WIDTH >= 6:
+        tl.store(tail - 4 * STATE_ROW, h4, mask)
+    # 短序列展开，长序列用循环控制编译开销。
+    for i in (tl.static_range if ROWS <= 8 else tl.range)(ROWS):
+        v = tl.load(src + i * ROW, mask)
+        tl.store(tail + i * STATE_ROW, v, mask)
+        acc = initial
+        if WIDTH >= 6:
+            acc += h5.to(tl.float32) * w5
+            h5 = h4
+        if WIDTH >= 5:
+            acc += h4.to(tl.float32) * w4
+            h4 = h3
+        if WIDTH >= 4:
+            acc += h3.to(tl.float32) * w3
+            h3 = h2
+        if WIDTH >= 3:
+            acc += h2.to(tl.float32) * w2
+            h2 = h1
+        acc += h1.to(tl.float32) * w1
+        h1 = v
+        acc += v.to(tl.float32) * w0
+        if SILU:
+            acc = acc / (1 + tl.exp(-acc))
+        tl.store(src + i * ROW, acc, mask)
+
+
 def causal_conv1d_update(
     x: torch.Tensor,
     conv_state: torch.Tensor,
@@ -314,6 +411,7 @@ def causal_conv1d_update(
     num_accepted_tokens: Optional[torch.Tensor] = None,
     query_start_loc: Optional[torch.Tensor] = None,
     pad_slot_id: int = -1,
+    fixed_maca: bool = False,
 ):
     """MTP decode causal depthwise conv1d update.
 
@@ -327,8 +425,9 @@ def causal_conv1d_update(
         x: ``(num_tokens, dim)`` float — flattened varlen input grouped by
             ``query_start_loc``.  Each request contributes ``mtp_step + 1``
             tokens.
-        conv_state: ``(num_slots, dim, state_len)`` float with
-            ``state_len == width - 1 + mtp_step``.
+        conv_state: ``(num_slots, dim, state_len)`` or ``(num_slots, state_len, dim)``
+            with ``state_len == width - 1 + mtp_step``.
+        fixed_maca: 同一批次的每个请求均有 mtp_step + 1 行，且按请求连续排列。
         weight: depthwise filter of shape ``(dim, width)``.
         mtp_step: number of extra MTP tokens per request
             (``seqlen == mtp_step + 1``).
@@ -355,9 +454,10 @@ def causal_conv1d_update(
     assert conv_state_indices is not None
     batch = conv_state_indices.size(0)  # number of requests
     dim = x.size(1)
-    _, width = weight.shape
-    # conv_state is (num_slots, dim, state_len) or, on MLU, (num_slots, state_len, dim).
-    feat_last = conv_state.size(-1) == dim
+    weight_dim, width = weight.shape
+    assert weight_dim == dim and 2 <= width <= 6, f"Invalid conv weight {weight.shape} for dim={dim}"
+
+    feat_last = _conv_state_feat_last(conv_state, dim)
     if feat_last:
         state_len = conv_state.size(1)
         stride_istate_seq, stride_istate_token, stride_istate_dim = conv_state.stride()
@@ -366,6 +466,22 @@ def causal_conv1d_update(
         stride_istate_seq, stride_istate_dim, stride_istate_token = conv_state.stride()
 
     assert state_len == width - 1 + mtp_step
+
+    # 固定行数且通道连续时，内核可直接按列读写。
+    rows = mtp_step + 1
+    if fixed_maca and x.size(0) == batch * rows and x.stride(1) == stride_istate_dim == 1:
+        packed = (
+            weight.dtype == torch.bfloat16 and width == 4
+            and weight.is_contiguous() and weight.storage_offset() % 2 == 0
+        )
+        _fixed_maca_conv[(batch, triton.cdiv(dim, 128))](
+            x, weight, bias, conv_state, conv_state_indices, num_accepted_tokens,
+            x.stride(0), stride_istate_seq, stride_istate_token,
+            conv_state_indices.stride(0), num_accepted_tokens.stride(0), pad_slot_id,
+            weight.stride(0), weight.stride(1), packed, activation is not None,
+            dim, width, rows, 128, num_warps=2,
+        )
+        return x.to(original_x_dtype)
 
     # adopt the strategy in vLLM that overwrites 'x' directly, rather than creating a new tensor 'o'
     out = x
@@ -408,6 +524,8 @@ def causal_conv1d_update(
         stride_istate_dim,
         stride_istate_token,
         stride_state_indices,
+        num_accepted_tokens.stride(0),
+        query_start_loc.stride(0),
         stride_o_dim,
         stride_o_token,
         # others
