@@ -632,12 +632,26 @@ class InferReq:
             self.generator = torch.Generator(device=get_target_device())
             self.generator.manual_seed(self.sampling_param.shm_param.seed)
 
+        if self.args.sampling_backend == "maca_triton":
+            self.maca_topk = self._get_maca_topk()
+
         if init_prefix_cache:
             if g_infer_context.is_linear_att_mixed_model:
                 self._linear_match_radix_cache()
             else:
                 self._match_radix_cache()
         return
+
+    def _get_maca_topk(self) -> Optional[Tuple[int, float]]:
+        # 复用采样初始化时计算的惩罚标志。
+        shm = self.sampling_param.shm_param
+        if (
+            self.need_out_token_id_statistics
+            or shm.temperature != 1.0
+            or shm.exponential_decay_length_penalty.item1 != 1.0
+        ):
+            return None
+        return shm.top_k, shm.top_p
 
     def _init_all_state(self):
         self.shm_req = g_infer_context.shm_req_manager.get_req_obj_by_index(self.shm_index)

@@ -6,12 +6,68 @@ from lightllm.utils.device_utils import is_maca
 from lightllm.utils.envs_utils import get_env_start_args
 
 
+_MACA_COMPACT_TOPK_LIMIT = 256
+
+
+def _maca_uniform_topk(reqs: List[InferReq], vocab_size: int) -> Optional[Tuple[int, float]]:
+    """仅在无需调整 logits 且采样参数一致时返回公共参数。"""
+    common = reqs[0].maca_topk
+    if common is None:
+        return None
+    k, _ = common
+    if not 1 < k <= _MACA_COMPACT_TOPK_LIMIT or k >= vocab_size:
+        return None
+    previous = None
+    for req in reqs:
+        if req is previous:
+            continue
+        previous = req
+        if (
+            req.maca_topk != common
+            or req.generator is not None
+            or req.sampling_param.invalid_token_ids
+            or req.cur_output_len + 1 < req.sampling_param.shm_param.min_new_tokens
+        ):
+            return None
+    return common
+
+
+def _sample_maca_uniform(logits, k, p, mask, sampler):
+    if mask is not None:
+        mask(logits)
+    shape = (logits.shape[0],)
+    # 避免按任意用户概率值缓存张量。
+    return sampler(
+        probs=logits.softmax(dim=-1),
+        top_ps=torch.full(shape, p, dtype=torch.float32, device=logits.device),
+        top_ks=torch.full(shape, k, dtype=torch.int32, device=logits.device),
+        generators=None,
+        max_top_k=k,
+    )
+
+
 def sample(
     logits: torch.Tensor,
     reqs: List[InferReq],
     eos_id: List[int] = [2],
     post_penalty_mask_func: Optional[Callable[[torch.Tensor], None]] = None,
 ):
+    # 三步 EAGLE 每请求验证四行，目前仅 64 个请求时统一采样有稳定收益。
+    if (
+        len(reqs) == 256
+        and g_infer_context.args.sampling_backend == "maca_triton"
+        and g_infer_context.args.mtp_mode == "eagle_with_att"
+        and g_infer_context.args.mtp_step == 3
+        and not g_infer_context.args.mtp_dynamic_verify
+        and is_maca()
+    ):
+        common = _maca_uniform_topk(reqs, logits.shape[1])
+        if common is not None:
+            k, p = common
+            return _sample_maca_uniform(
+                logits, k, p, post_penalty_mask_func, g_infer_context.platform_backend.sampling.top_p_top_k_sample
+            )
+
     (
         b_req_idx,
         b_temperatures,
@@ -109,7 +165,7 @@ def sample(
                     top_ps=b_top_ps,
                     top_ks=b_top_ks,
                     generators=generators,
-                    **({"max_top_k": max_top_k} if get_env_start_args().sampling_backend == "maca_triton" else {}),
+                    **({"max_top_k": max_top_k} if g_infer_context.args.sampling_backend == "maca_triton" else {}),
                 )
             )
             return batch_next_token_ids.view(-1), batch_next_token_logprobs.view(-1)
@@ -146,25 +202,37 @@ def _top_p_top_k_maca(
     probs: torch.Tensor,
     top_ps: torch.Tensor,
     top_ks: torch.Tensor,
-    max_top_k: int,
+    max_top_k: int | None,
+    use_maca_kernels: bool,
 ):
     vocab_size = probs.shape[-1]
     max_k = int(top_ks.max().item()) if max_top_k is None else max_top_k
     if max_k <= 0 or max_k >= vocab_size:
         return _top_p_top_k(probs, top_ps, top_ks)
 
-    if is_maca() and probs.is_contiguous() and max_k <= 32:
+    if use_maca_kernels:
         from lightllm.common.basemodel.triton_kernel.post_process.c500_sampling import topk_decode_probs
 
         probs_sort, probs_idx = topk_decode_probs(probs, max_k)
     else:
         probs_sort, probs_idx = torch.topk(probs, max_k, dim=-1)
     rank = torch.arange(max_k, device=probs.device).view(1, -1)
-    probs_sort = probs_sort.clone()
     probs_sort[rank >= top_ks.view(-1, 1)] = 0.0
+    _mask_top_p_maca(probs_sort, top_ps)
+    return probs_sort, probs_idx
+
+
+def _mask_top_p_maca(probs_sort, top_ps):
     probs_sum = torch.cumsum(probs_sort, dim=-1)
     probs_sort[(probs_sum - probs_sort) > top_ps.view(-1, 1)] = 0.0
-    return probs_sort, probs_idx
+
+
+def sample_maca_vocab(output, k, p, mask_padding):
+    probs, ids = output.topk(k, mask_padding)
+    top_ps = probs.new_full((probs.shape[0],), p)
+    _mask_top_p_maca(probs, top_ps)
+    sampled = _maca_sample_compact_topk(probs, output.vocab_size)
+    return ids.gather(1, sampled).view(-1), probs.gather(1, sampled).log().view(-1)
 
 
 def _maca_sample_compact_topk(probs: torch.Tensor, vocab_size: int) -> torch.Tensor:
@@ -175,6 +243,32 @@ def _maca_sample_compact_topk(probs: torch.Tensor, vocab_size: int) -> torch.Ten
     # 和采样后的随机数生成器状态都与原来的 torch.multinomial 一致。
     noise = probs.new_empty((probs.shape[0], vocab_size)).exponential_()
     return (probs / noise[:, : probs.shape[1]]).argmax(dim=1, keepdim=True)
+
+
+def top_p_top_k_sample_maca(
+    *,
+    probs: torch.Tensor,
+    top_ps: torch.Tensor,
+    top_ks: torch.Tensor,
+    generators: Sequence[Optional[torch.Generator]] | None = None,
+    max_top_k: int | None = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    use_maca_kernels = is_maca()
+    probs_sort, probs_idx = _top_p_top_k_maca(probs, top_ps, top_ks, max_top_k, use_maca_kernels)
+    if generators is not None:
+        sampled_index = _random_sample(probs_sort, generators).view(-1, 1)
+    elif use_maca_kernels and probs_sort.shape[1] <= _MACA_COMPACT_TOPK_LIMIT:
+        sampled_index = _maca_sample_compact_topk(probs_sort, probs.shape[1])
+    else:
+        if probs_sort.shape[-1] == probs.shape[-1]:
+            sample_probs = probs_sort
+        else:
+            sample_probs = probs.new_zeros(probs.shape)
+            sample_probs[:, : probs_sort.shape[-1]] = probs_sort
+        sampled_index = torch.multinomial(sample_probs, num_samples=1, replacement=True)
+    next_token_ids = torch.gather(probs_idx, dim=1, index=sampled_index)
+    next_token_logprobs = torch.log(torch.gather(probs_sort, dim=1, index=sampled_index))
+    return next_token_ids.view(-1), next_token_logprobs.view(-1)
 
 
 def top_p_top_k_sample_triton(
@@ -214,22 +308,9 @@ def top_p_top_k_sample_triton(
         return next_token_ids.view(-1), next_token_logprobs.view(-1)
 
     elif sampling_backend == "maca_triton":
-        probs_sort, probs_idx = _top_p_top_k_maca(probs, top_ps, top_ks, max_top_k)
-        if generators is not None:
-            sampled_index = _random_sample(probs_sort, generators).view(-1, 1)
-        elif is_maca() and probs_sort.shape[1] <= 256:
-            sampled_index = _maca_sample_compact_topk(probs_sort, probs.shape[1])
-        else:
-            if probs_sort.shape[-1] == probs.shape[-1]:
-                sample_probs = probs_sort
-            else:
-                sample_probs = probs.new_zeros(probs.shape)
-                sample_probs[:, : probs_sort.shape[-1]] = probs_sort
-            sampled_index = torch.multinomial(sample_probs, num_samples=1, replacement=True)
-        next_token_ids = torch.gather(probs_idx, dim=1, index=sampled_index)
-        next_token_logprobs = torch.log(torch.gather(probs_sort, dim=1, index=sampled_index))
-
-        return next_token_ids.view(-1), next_token_logprobs.view(-1)
+        return top_p_top_k_sample_maca(
+            probs=probs, top_ps=top_ps, top_ks=top_ks, generators=generators, max_top_k=max_top_k
+        )
 
     elif sampling_backend == "flashinfer":
         from flashinfer.sampling import top_k_top_p_sampling_from_probs

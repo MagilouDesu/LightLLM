@@ -22,7 +22,7 @@ class AscendBackend(Backend):
         super().__init__(AscendRuntime(), AscendGraphBackend())
 
 
-@register_platform("maca", ops_fallback=("cuda_like",), sampling_fallback=("cuda_like",))
+@register_platform("maca", ops_fallback=("cuda_like",), sampling_fallback=("maca", "cuda_like"))
 class MacaBackend(CudaBackend):
     pass
 

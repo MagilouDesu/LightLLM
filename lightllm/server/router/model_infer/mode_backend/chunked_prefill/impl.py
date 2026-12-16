@@ -24,6 +24,16 @@ from lightllm.utils.envs_utils import get_env_start_args
 logger = init_logger(__name__)
 
 
+def _wait_for_post_handle(event_pack: OverlapEventPack, sync_event) -> None:
+    # MCCL 通信结束后才能唤醒下一轮广播，其他平台可先通知再等待。
+    if is_musa() or is_maca():
+        sync_event.synchronize()
+        event_pack.notify_forward_and_wait_post_handle()
+    else:
+        event_pack.notify_forward_and_wait_post_handle()
+        sync_event.synchronize()
+
+
 class ChunkedPrefillBackend(ModeBackend):
     def __init__(self) -> None:
         super().__init__()
@@ -39,6 +49,7 @@ class ChunkedPrefillBackend(ModeBackend):
             self.prefill = self.prefill_normal
             self.decode = self.decode_normal
 
+        self._ready_for_next_step = None
         self.classed_req_strict_prefill = False
         return
 
@@ -48,6 +59,10 @@ class ChunkedPrefillBackend(ModeBackend):
         width = self.args.mtp_step + 1
         self._mtp_start_rows = torch.arange(
             0, manager.max_request_num * width, width, dtype=torch.int32, device=manager.target_device
+        )
+        # 仅单机串行模式可在草稿执行期间提前处理验证结果。
+        self._enable_maca_early_post = (
+            not getattr(self, "support_overlap", True) and self.run_mode == "normal" and self.nnodes == 1
         )
         self.spec_engine = SpecEngine(
             backend=self,
@@ -137,14 +152,8 @@ class ChunkedPrefillBackend(ModeBackend):
         event_pack.notify_post_handle_and_wait_pre_post_handle()
         update_packs = self._pre_post_handle(run_reqs, is_chuncked_mode=not self.disable_chunked_prefill)
 
-        # 另一个线程被放开后会立刻 broadcast。本步 allreduce 还在
-        # overlap stream 上时，两条集合通信打进同一个 MCCL 组，会卡住。
-        if is_musa() or is_maca():
-            sync_event.synchronize()
-
         # 第三阶段
-        event_pack.notify_forward_and_wait_post_handle()
-        sync_event.synchronize()
+        _wait_for_post_handle(event_pack, sync_event)
         self._post_handle(
             run_reqs=run_reqs,
             next_token_ids=next_token_ids_cpu,
@@ -181,12 +190,8 @@ class ChunkedPrefillBackend(ModeBackend):
         event_pack.notify_post_handle_and_wait_pre_post_handle()
         update_packs = self._pre_post_handle(run_reqs, is_chuncked_mode=False)
 
-        if is_musa() or is_maca():
-            sync_event.synchronize()
-
         # 第三阶段
-        event_pack.notify_forward_and_wait_post_handle()
-        sync_event.synchronize()
+        _wait_for_post_handle(event_pack, sync_event)
         self._post_handle(
             run_reqs=run_reqs,
             next_token_ids=next_token_ids_cpu,
@@ -241,12 +246,8 @@ class ChunkedPrefillBackend(ModeBackend):
         event_pack.notify_post_handle_and_wait_pre_post_handle()
         update_packs = self._pre_post_handle(run_reqs, is_chuncked_mode=not self.disable_chunked_prefill)
 
-        if is_musa() or is_maca():
-            sync_event.synchronize()
-
         # 第三阶段
-        event_pack.notify_forward_and_wait_post_handle()
-        sync_event.synchronize()
+        _wait_for_post_handle(event_pack, sync_event)
 
         self._post_handle(
             run_reqs=run_reqs,
@@ -261,6 +262,52 @@ class ChunkedPrefillBackend(ModeBackend):
         # 第四阶段
         event_pack.notify_pre_post_handle()
         return
+
+    def _try_read_new_reqs_normal(self):
+        ready = self._ready_for_next_step
+        if ready is None:
+            return super()._try_read_new_reqs_normal()
+
+        self._ready_for_next_step = None
+        if ready:
+            self._read_reqs_buffer_and_init_reqs()
+
+    def _maca_post_group(self, model_output):
+        if not self._enable_maca_early_post:
+            return None
+        from lightllm.common.basemodel.maca_vocab import MacaVocabOutput
+
+        # 采样回退会汇总词表，只有保留分片时才能复用 TP 的 CPU 进程组。
+        if isinstance(model_output, MacaVocabOutput):
+            return model_output.comm.group
+        return None
+
+    def _sample_mtp_target(self, output, run_reqs, model_input):
+        mask = self.decode_mask_func is not None and self.args.output_constraint_mode == "xgrammar"
+        if model_input.return_local_logits:
+            from lightllm.common.basemodel.maca_vocab import MacaVocabOutput
+            from lightllm.server.router.model_infer.mode_backend.generic_post_process import (
+                _maca_uniform_topk,
+                sample_maca_vocab,
+            )
+
+            if isinstance(output, MacaVocabOutput):
+                # 各卡须按相同的请求参数选择通信路径。
+                common = _maca_uniform_topk(run_reqs, output.vocab_size)
+                if common is not None and (
+                    self.decode_mask_func is None
+                    or (mask and hasattr(self, "_has_output_constraints") and not self._has_output_constraints(run_reqs))
+                ):
+                    mask_padding = self._mask_padding_logits if mask else None
+                    return output, *sample_maca_vocab(output, *common, mask_padding)
+                output = output.gather()
+
+        def apply_mask(logits):
+            self.decode_mask_func(run_reqs, logits, model_input.b_mtp_index)
+
+        return output, *sample(
+            output.logits, run_reqs, self.eos_id, post_penalty_mask_func=apply_mask if mask else None
+        )
 
     def decode_mtp(
         self,
@@ -281,6 +328,8 @@ class ChunkedPrefillBackend(ModeBackend):
                 plan=spec_plan,
             )
 
+            # 采样按真实行数判断，补齐后捕图的分片可能仍需汇总。
+            model_input.return_local_logits = len(run_reqs) in getattr(self.model, "local_logits_rows", ())
             model_output = self.model.forward(model_input)
             # 动态 MTP verify 可能只从原始物理 batch 中选择部分行参与 target forward。
             # 等待异步回传的行选择掩码后，按相同掩码过滤 run_reqs，使请求列表的
@@ -292,19 +341,8 @@ class ChunkedPrefillBackend(ModeBackend):
                 b_req_mtp_start_loc = gen_b_req_mtp_start_loc(model_input.b_mtp_index, num_reqs=req_num)
             else:
                 b_req_mtp_start_loc = self._mtp_start_rows[:req_num]
-            next_token_ids, next_token_logprobs = sample(
-                model_output.logits,
-                run_reqs,
-                self.eos_id,
-                post_penalty_mask_func=(
-                    (
-                        lambda adjusted_logits: self.decode_mask_func(
-                            run_reqs, adjusted_logits, model_input.b_mtp_index
-                        )
-                    )
-                    if self.decode_mask_func is not None and self.args.output_constraint_mode == "xgrammar"
-                    else None
-                ),
+            model_output, next_token_ids, next_token_logprobs = self._sample_mtp_target(
+                model_output, run_reqs, model_input
             )
             next_token_ranks = self._get_next_token_ranks(model_output.logits, next_token_ids)
 
@@ -323,6 +361,13 @@ class ChunkedPrefillBackend(ModeBackend):
                 key="mtp_accept_len",
                 gpu_tensor=mtp_accept_len,
             )
+
+            post_group = self._maca_post_group(model_output)
+            if post_group is not None:
+                # 用 verify_event 覆盖已验证结果的回拷，草稿回放期间即可发布。
+                next_token_ids_cpu, next_token_logprobs_cpu, next_token_ranks_cpu = (
+                    self._async_copy_next_token_infos_to_pin_mem(next_token_ids, next_token_logprobs, next_token_ranks)
+                )
 
             verify_event = self.backend_runtime.create_event()
             verify_event.record()
@@ -351,15 +396,10 @@ class ChunkedPrefillBackend(ModeBackend):
                 reqs=decode_reqs,
             )
 
-            (
-                next_token_ids_cpu,
-                next_token_logprobs_cpu,
-                next_token_ranks_cpu,
-            ) = self._async_copy_next_token_infos_to_pin_mem(
-                next_token_ids=next_token_ids,
-                next_token_logprobs=next_token_logprobs,
-                next_token_ranks=next_token_ranks,
-            )
+            if post_group is None:
+                next_token_ids_cpu, next_token_logprobs_cpu, next_token_ranks_cpu = (
+                    self._async_copy_next_token_infos_to_pin_mem(next_token_ids, next_token_logprobs, next_token_ranks)
+                )
 
             sync_event = self.backend_runtime.create_event()
             sync_event.record()
@@ -373,12 +413,11 @@ class ChunkedPrefillBackend(ModeBackend):
 
         update_packs = self._pre_post_handle(verify_ok_reqs, is_chuncked_mode=False)
 
-        if is_musa() or is_maca():
-            sync_event.synchronize()
-
         # 第三阶段
-        event_pack.notify_forward_and_wait_post_handle()
-        sync_event.synchronize()
+        if post_group is None:
+            _wait_for_post_handle(event_pack, sync_event)
+        else:
+            event_pack.notify_forward_and_wait_post_handle()
 
         spec_engine.update_planner_statics(
             plan=spec_plan,
@@ -403,6 +442,15 @@ class ChunkedPrefillBackend(ModeBackend):
             run_reqs_update_packs=update_packs,
             extra_post_req_handle_func=self.extra_post_req_handle_func,
         )
+
+        if post_group is not None:
+            # 草稿执行期间各卡在 CPU 上同步队列状态，下一轮再读命令。
+            ready = self.is_master_in_node and self.shm_reqs_io_buffer.is_ready()
+            flag = torch.tensor([int(ready)], dtype=torch.int32, device="cpu")
+            torch.distributed.broadcast(flag, src=0, group=post_group)
+            self._ready_for_next_step = bool(flag.item())
+            # 草稿完成后才能复用 KV 槽位或唤醒其他线程。
+            sync_event.synchronize()
 
         # 草稿回拷已完成，在请求槽位复用前更新约束表。
         mtp_utils.flush_staged_constraint_tokens(self)

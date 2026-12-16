@@ -300,6 +300,12 @@ class NCCLLibrary:
                 f.restype = func.restype
                 f.argtypes = func.argtypes
                 _funcs[func.name] = f
+            # MCCL 按每个对端的元素数计数，接口同 AllGather。其他库可能不支持此操作。
+            exchange = getattr(self.lib, "mcclAllToAll", None)
+            if exchange is not None:
+                exchange.restype = ncclResult_t
+                exchange.argtypes = _funcs["ncclAllGather"].argtypes
+                _funcs["mcclAllToAll"] = exchange
             NCCLLibrary.path_to_dict_mapping[so_file] = _funcs
         self._funcs = NCCLLibrary.path_to_dict_mapping[so_file]
 
@@ -379,6 +385,13 @@ class NCCLLibrary:
         # when we pass int to a function, it will be converted to `ctypes.c_int`
         # by ctypes automatically
         self.NCCL_CHECK(self._funcs["ncclAllGather"](sendbuff, recvbuff, count, datatype, comm, stream))
+
+    @property
+    def has_mccl_all_to_all(self) -> bool:
+        return "mcclAllToAll" in self._funcs
+
+    def mcclAllToAll(self, sendbuff, recvbuff, count, datatype, comm, stream) -> None:
+        self.NCCL_CHECK(self._funcs["mcclAllToAll"](sendbuff, recvbuff, count, datatype, comm, stream))
 
     def ncclSend(
         self, sendbuff: buffer_type, count: int, datatype: int, dest: int, comm: ncclComm_t, stream: cudaStream_t

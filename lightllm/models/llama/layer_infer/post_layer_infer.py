@@ -99,21 +99,27 @@ class LlamaPostLayerInfer(PostLayerInferTpl):
         normed = None
 
         vocab_size = layer_weight.lm_head_weight_.vocab_size
+        maca_prefill = infer_state.is_prefill and infer_state.platform_backend.name == "maca"
         if self.tp_world_size_ == 1:
             gather_data = logic_batch
         else:
             gather_data = self.alloc_tensor((vocab_size, token_num), dtype=hidden.dtype, device=hidden.device)
-            split_indexes = np.linspace(0, vocab_size, self.tp_world_size_ + 1, dtype=np.int64)
-            all_gather(
-                [gather_data[split_indexes[i] : split_indexes[i + 1], :] for i in range(self.tp_world_size_)],
-                logic_batch,
-                group=infer_state.dist_group,
-                async_op=False,
-            )
+            # 词表均分时在当前流汇总，避免跨流等待。
+            comm = infer_state.dist_group.pynccl_reduce
+            if maca_prefill and vocab_size % self.tp_world_size_ == 0 and comm is not None:
+                comm.all_gather_into_tensor(gather_data, logic_batch.contiguous())
+            else:
+                split_indexes = np.linspace(0, vocab_size, self.tp_world_size_ + 1, dtype=np.int64)
+                all_gather(
+                    [gather_data[split_indexes[i] : split_indexes[i + 1], :] for i in range(self.tp_world_size_)],
+                    logic_batch,
+                    group=infer_state.dist_group,
+                    async_op=False,
+                )
         logic_batch = None
 
         ans_logics = self.alloc_tensor((token_num, vocab_size), dtype=torch.float32, device=hidden.device)
-        transpose_logits(gather_data, ans_logics)
+        transpose_logits(gather_data, ans_logics, maca_prefill=maca_prefill)
         gather_data = None
         return ans_logics
 

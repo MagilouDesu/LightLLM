@@ -65,6 +65,9 @@ class ModelInput:
     # MetaX INT8 KV 预填充复用路由切片（查询起止位置、请求 ID、前缀长度）。
     prefill_request_slices: Optional[tuple[tuple[int, int, int, int], ...]] = None
 
+    # 采样前允许返回本卡词表分片。
+    return_local_logits: bool = False
+
     # MetaX 线性注意力用路由侧查询长度计算分块数。
     prefill_q_lengths: Optional[tuple[int, ...]] = None
 

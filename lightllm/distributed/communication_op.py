@@ -113,7 +113,8 @@ class CustomProcessGroup:
         except Exception as e:
             logger.warning("PyNcclCommunicator init failed: %s. Falling back to dist.all_reduce.", e)
             return
-        if comm.disabled:
+        # 仅注册可用且规模匹配的通信器，调用方只需判空。
+        if comm.disabled or comm.world_size != self.dp_world_size:
             return
         self.pynccl_reduce = comm
         logger.info(
@@ -140,7 +141,7 @@ class CustomProcessGroup:
         if self.symm_mem_reduce is not None and self.symm_mem_reduce.should_use(input_):
             self.symm_mem_reduce.all_reduce(input_)
             return
-        if self.pynccl_reduce is not None and not self.pynccl_reduce.disabled:
+        if self.pynccl_reduce is not None:
             self.pynccl_reduce.all_reduce(input_, inplace=True)
             return
         return dist.all_reduce(input_, group=self.device_group)
