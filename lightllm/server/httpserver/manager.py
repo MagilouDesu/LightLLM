@@ -10,6 +10,7 @@ import copy
 import hashlib
 import datetime
 import pickle
+import weakref
 from array import array
 from frozendict import frozendict
 
@@ -30,7 +31,7 @@ from lightllm.server.core.objs import SamplingParams
 from lightllm.server.core.objs.out_token_circlequeue import LIGHTLLM_OUT_TOKEN_QUEUE_SIZE
 from lightllm.server.core.objs.io_objs import GroupReqObjs
 from lightllm.server.core.objs.shm_req_manager import ShmReqManager
-from lightllm.server.core.objs.atomic_array_lock import AtomicShmArrayLock, AsyncLock, AtomicLockItem
+from lightllm.server.core.objs.atomic_array_lock import AtomicShmArrayLock, AsyncLock
 from lightllm.server.router.dynamic_prompt.shared_arr import SharedInt
 from lightllm.server.metrics.manager import MetricClient
 from .rl_controller import HttpRlController
@@ -58,9 +59,7 @@ class HttpServerManager(HttpRlManagerHelper, object):
 
         self.multinode_req_manager = None
         self.nnodes = args.nnodes
-        self._shm_lock_pool = AtomicShmArrayLock(f"{get_unique_server_name()}_lightllm_resource_lock", 2)
-        self._resource_lock = AsyncLock(self._shm_lock_pool.get_lock_context(0))
-        self._run_reqs_count_lock = AsyncLock(self._shm_lock_pool.get_lock_context(1))
+        self._init_shared_locks()
         self.node_rank = args.node_rank
         self.is_multinode_tp = args.dp == 1 and args.nnodes > 1
         self.is_multinode_tp_master = args.dp == 1 and args.nnodes > 1 and args.node_rank == 0
@@ -139,6 +138,15 @@ class HttpServerManager(HttpRlManagerHelper, object):
         # router 进程会在启动后向这个共享内存写入正确的max_total_token_num 参数，用于后续的请求控制。
         self.shm_max_total_token_num = SharedInt(f"{get_unique_server_name()}_shm_max_total_token_num")
         return
+
+    def _init_shared_locks(self):
+        pool = AtomicShmArrayLock(f"{get_unique_server_name()}_lightllm_resource_lock", 2)
+        resource = pool.get_lock_context(0)
+        running = pool.get_lock_context(1)
+        self._resource_lock = AsyncLock(resource)
+        self._run_reqs_count_lock = AsyncLock(running)
+        # 后台请求退出时仍需用锁，等管理器回收或进程退出再关闭。
+        weakref.finalize(self, pool.close, resource, running)
 
     def _log_stage_timing(self, group_request_id: int, start_time: float, stage: str, **kwargs):
         if self.args.detail_log:
