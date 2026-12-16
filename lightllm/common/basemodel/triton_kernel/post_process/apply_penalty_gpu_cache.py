@@ -9,7 +9,6 @@ import numpy as np
 def _fwd_kernel_apply_penalty_cache(
     Logits,
     stride_logit_b,
-    stride_logit_s,
     b_req_idx,
     req_to_presence_penalty,
     req_to_frequency_penalty,
@@ -46,11 +45,10 @@ def _fwd_kernel_apply_penalty_cache(
     return
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["batch_size"])
 def _eos_penalty(
     Logits,
     stride_logit_b,
-    stride_logit_s,
     b_req_idx,
     req_to_exponential_decay_length_penalty,
     b_length_penalty_param,
@@ -100,7 +98,6 @@ def apply_penalty_gpu_cache(
     _fwd_kernel_apply_penalty_cache[(Logits.shape[0], triton.cdiv(vocab_size, BLOCK_P))](
         Logits=Logits,
         stride_logit_b=Logits.stride(0),
-        stride_logit_s=Logits.stride(1),
         b_req_idx=b_req_idx,
         req_to_presence_penalty=req_to_presence_penalty,
         req_to_frequency_penalty=req_to_frequency_penalty,
@@ -118,7 +115,6 @@ def apply_penalty_gpu_cache(
     _eos_penalty[grid](
         Logits=Logits,
         stride_logit_b=Logits.stride(0),
-        stride_logit_s=Logits.stride(1),
         b_req_idx=b_req_idx,
         req_to_exponential_decay_length_penalty=req_to_exponential_decay_length_penalty,
         b_length_penalty_param=b_length_penalty_param,

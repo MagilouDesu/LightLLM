@@ -80,7 +80,7 @@ def gen_sampling_params(b_req_idx: torch.Tensor, req_sampling_params_manager):
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["input_size"])
 def _token_id_counter_kernel(
     prompt_ids_ptr,
     token_id_to_counter_ptr,
@@ -115,7 +115,7 @@ def token_id_counter(prompt_ids: torch.Tensor, out_token_id_counter: torch.Tenso
     return
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["batch_size"])
 def _token_id_counter_update_kernel(
     b_req_idx_ptr,
     req_to_out_token_id_counter_ptr,
@@ -124,11 +124,8 @@ def _token_id_counter_update_kernel(
     next_token_ids_ptr,
     mask_ptr,
     batch_size,
-    vocab_size,
-    num_req_rows,
     HAS_MASK: tl.constexpr,
     BLOCK: tl.constexpr,
-    OLD_VERSION_TRITON: tl.constexpr,
 ):
 
     block_start_index = tl.program_id(0) * BLOCK
@@ -140,11 +137,7 @@ def _token_id_counter_update_kernel(
 
     if HAS_MASK:
         mask = tl.load(mask_ptr + offs, mask=loc_mask, other=False)
-        # tt.atomic_rmw must be 1-bit inputs on NPU 
-        add_mask = (loc_mask & mask) != 0
-        if OLD_VERSION_TRITON:
-            mask = mask != 0
-        update_mask = add_mask
+        update_mask = (loc_mask & mask) != 0
     else:
         update_mask = loc_mask
 
@@ -181,11 +174,8 @@ def update_req_to_token_id_counter(
         next_token_ids_ptr=next_token_ids,
         mask_ptr=mask,
         batch_size=batch_size,
-        vocab_size=vocab_size,
-        num_req_rows=num_req_rows,
         HAS_MASK=has_mask,
         BLOCK=BLOCK,
-        OLD_VERSION_TRITON=triton.__version__ < "3.2.0",
         num_warps=1,
     )
     return
