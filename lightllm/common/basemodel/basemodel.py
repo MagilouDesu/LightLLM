@@ -406,6 +406,8 @@ class TpPartBaseModel:
         infer_state.decode_query_group_size = model_input.decode_query_group_size
         infer_state.b_position_delta = model_input.b_position_delta
         if model_input.is_prefill:
+            infer_state.prefill_request_slices = model_input.prefill_request_slices
+            infer_state.prefill_q_lengths = model_input.prefill_q_lengths
             if model_input.b_ready_cache_len is not None:
                 infer_state.b_ready_cache_len = model_input.b_ready_cache_len
             else:
@@ -474,7 +476,9 @@ class TpPartBaseModel:
                 padded_batch_size, dtype=torch.int32, device=model_input.b_seq_len.device
             ) % padding_width
             padding_seq_len = padding_offsets + 1
-            new_model_input.total_token_num += int(padding_seq_len.sum().item())
+            # 完整组和尾组分别求和，避免回读 GPU。
+            groups, tail = divmod(padded_batch_size, padding_width)
+            new_model_input.total_token_num += (groups * padding_width * (padding_width + 1) + tail * (tail + 1)) // 2
         else:
             new_model_input.total_token_num += padded_batch_size * 2
         new_model_input.max_kv_seq_len = max(2, padding_width, model_input.max_kv_seq_len)
@@ -557,6 +561,12 @@ class TpPartBaseModel:
         new_model_input.b_seq_len = F.pad(new_model_input.b_seq_len, (0, 1), mode="constant", value=padded_token_num)
         new_model_input.b_ready_cache_len = F.pad(new_model_input.b_ready_cache_len, (0, 1), mode="constant", value=0)
         new_model_input.b_is_decode_req = F.pad(new_model_input.b_is_decode_req, (0, 1), mode="constant", value=False)
+        if model_input.prefill_q_lengths is not None:
+            new_model_input.prefill_q_lengths = model_input.prefill_q_lengths + (padded_token_num,)
+        if model_input.prefill_request_slices is not None:
+            new_model_input.prefill_request_slices = model_input.prefill_request_slices + (
+                (handle_token_num, new_handle_token_num, self.req_manager.HOLD_REQUEST_ID, 0),
+            )
         b_q_seq_len = new_model_input.b_seq_len - new_model_input.b_ready_cache_len
         new_model_input.b_prefill_start_loc = b_q_seq_len.cumsum(dim=0, dtype=torch.int32) - b_q_seq_len
         # 构建新的list, 使用 append 可能会让外面使用的数组引用发生变化，导致错误。

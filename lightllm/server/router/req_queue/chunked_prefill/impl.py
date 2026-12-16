@@ -1,5 +1,6 @@
 import uuid
-from lightllm.utils.envs_utils import get_page_size
+from collections import OrderedDict
+from lightllm.utils.envs_utils import can_reuse_local_small_pages, get_page_size
 import numpy as np
 from ...batch import Batch, Req
 from lightllm.server.router.req_queue.base_queue import BaseQueue
@@ -9,6 +10,59 @@ class ChunkedPrefillQueue(BaseQueue):
     def __init__(self, args, router, dp_index, dp_size_in_node) -> None:
         super().__init__(args, router, dp_index, dp_size_in_node)
         self.batch_max_tokens = self.batch_max_tokens * 2
+
+        # 仅用本地缓存历史估算首块开销。
+        self._recent_prefixes = None
+        if (
+            args.hardware_platform == "maca"
+            and not args.disable_chunked_prefill
+            and not args.disable_dynamic_prompt_cache
+            and (args.linear_att_cache_size or 0) > 0
+            and can_reuse_local_small_pages(args)
+        ):
+            self._recent_prefixes = OrderedDict()
+
+    @staticmethod
+    def _prefix_key(req: Req):
+        pages = req.linear_att_token_hash_list
+        n = pages.size
+        if not n or req.sample_params.disable_prompt_cache:
+            return None
+        # 每个 128 位累积哈希占两个连续的 uint64 槽位。
+        return pages.items[2 * n - 2], pages.items[2 * n - 1], n
+
+    def _first_chunk_estimate(self, req: Req):
+        full = req.get_first_router_need_tokens()
+        if self._recent_prefixes is None:
+            return full
+        key = self._prefix_key(req)
+        if key not in self._recent_prefixes:
+            return full
+        # 整页未命中时仍需关注完整前缀。排队至少四条才放宽双请求预算。
+        # 后端再校验实际命中、显存和计算预算。
+        page = self.args.linear_att_hash_page_size
+        suffix = req.input_len - key[2] * page
+        if suffix >= page:
+            if len(self.waiting_req_list) < 4:
+                return full
+            return min(full, max(suffix, self.batch_max_tokens // 3 + 1))
+        return min(full, max(suffix, (self.batch_max_tokens + 15) // 16))
+
+    def _defer_long_prefill(self, req: Req, current_batch: Batch) -> bool:
+        if self._recent_prefixes is None or current_batch is None:
+            return False
+        # 优先完成当前大页的短尾，避免长请求拖慢首字。忽略暂停和其他 DP 的请求。
+        big_page = self.args.linear_att_hash_page_size * self.args.linear_att_page_block_num
+        if not req.linear_att_token_hash_list.size or req.get_first_router_need_tokens() <= big_page:
+            return False
+        if self._prefix_key(req) in self._recent_prefixes:
+            return False
+        return any(
+            active.sample_params.suggested_dp_index == self.dp_index
+            and not active.is_paused
+            and not active.is_infer_decode()
+            for active in current_batch.reqs
+        )
 
     def _init_cache_list(self, current_batch: Batch, is_busy):
         if current_batch is not None:
@@ -40,7 +94,7 @@ class ChunkedPrefillQueue(BaseQueue):
 
         ok_req_num = len(self.cache_len_list) <= self.running_max_req_size
 
-        new_batch_first_router_need_tokens += req.get_first_router_need_tokens()
+        new_batch_first_router_need_tokens += self._first_chunk_estimate(req)
         ok_prefill = new_batch_first_router_need_tokens <= self.batch_max_tokens
 
         if ok_token_num and ok_req_num and ok_prefill:
@@ -81,6 +135,8 @@ class ChunkedPrefillQueue(BaseQueue):
         waiting_queue = self.waiting_req_list
 
         for req in waiting_queue:
+            if self._defer_long_prefill(req, current_batch):
+                break
             ok_insert, new_batch_first_router_need_tokens = self._can_add_new_req(
                 req, is_busy, new_batch_first_router_need_tokens
             )
@@ -92,6 +148,14 @@ class ChunkedPrefillQueue(BaseQueue):
         new_batch = None
         if len(can_run_list) != 0:
             new_batch = Batch(uuid.uuid4().int, can_run_list, dp_size_in_node=self.dp_size_in_node)
+        if self._recent_prefixes is not None:
+            for req in can_run_list:
+                key = self._prefix_key(req)
+                if key is not None:
+                    self._recent_prefixes[key] = None
+                    self._recent_prefixes.move_to_end(key)
+                    if len(self._recent_prefixes) > self.args.linear_att_cache_size:
+                        self._recent_prefixes.popitem(last=False)
         self.waiting_req_list = self.waiting_req_list[consumed_req_count:]
         return new_batch
 

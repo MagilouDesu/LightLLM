@@ -54,6 +54,11 @@ def cpu_cache_need_store_bounded_state(args) -> bool:
     return args.run_mode != "decode"
 
 
+def can_reuse_local_small_pages(args) -> bool:
+    """仅普通模式的本地缓存可直接复用完整命中的小页。"""
+    return args.run_mode == "normal" and not args.enable_cpu_cache and not args.enable_dp_prompt_cache_fetch
+
+
 @lru_cache(maxsize=None)
 def get_llm_data_type() -> torch.dtype:
     data_type: str = get_env_start_args().data_type

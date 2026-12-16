@@ -51,7 +51,7 @@ class PagedFa3MetaXAttBackend(PagedFa3AttBackend):
 class PagedFa3MetaXPrefillAttState(PagedFa3PrefillAttState):
 
     def _normal_prefill_att(self, q, k, v, att_control: AttControl, alloc_func=torch.empty):
-        if att_control.use_att_sink and att_control.sink_weight is not None:
+        if att_control.use_att_sink:
             raise NotImplementedError(
                 "MetaX FlashAttention does not support attention sinks"
             )
@@ -84,9 +84,7 @@ class PagedFa3MetaXDecodeAttState(PagedFa3DecodeAttState):
     supports_noncausal_block = True
 
     def _normal_decode_att(self, q, k, v, att_control: AttControl, alloc_func=torch.empty):
-        if not self.causal and q.shape[0] != self.infer_state.batch_size:
-            raise ValueError("Unexpected GPU decode query shape for noncausal block")
-        if att_control.use_att_sink and att_control.sink_weight is not None:
+        if att_control.use_att_sink:
             raise NotImplementedError(
                 "MetaX FlashAttention does not support attention sinks"
             )
@@ -257,12 +255,12 @@ def _causal_tail_merge_kernel(
     stride_od,
     stride_tb,
     stride_tp,
-    n_q,
-    group,
     page_size,
     softmax_scale,
     DIM: tl.constexpr,
     N_TAIL: tl.constexpr,
+    N_Q: tl.constexpr,
+    GROUP: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
     batch = tl.program_id(0)
@@ -271,8 +269,8 @@ def _causal_tail_merge_kernel(
     mask = offs < DIM
     q = tl.load(Q + batch * stride_qb + head * stride_qh + offs * stride_qd, mask=mask, other=0.0).to(tl.float32)
     seqlen = tl.load(SeqLens + batch)
-    query_i = (head // group) % (N_TAIL + 1)
-    kv_head = head // (group * (N_TAIL + 1))
+    query_i = (head // GROUP) % (N_TAIL + 1)
+    kv_head = head // (GROUP * (N_TAIL + 1))
 
     neg = float("-inf")
     max_score = neg
@@ -317,11 +315,11 @@ def _causal_tail_merge_kernel(
     out1 = tl.where(has_prefix, out1, 0.0)
 
     has_any = has_prefix | has_tail
-    peak = tl.maximum(tl.where(has_prefix, lse1, neg), lse2)
+    peak = tl.maximum(lse1, lse2)
     peak = tl.where(has_any, peak, 0.0)
-    lse = peak + tl.log(tl.exp(tl.where(has_prefix, lse1, neg) - peak) + tl.exp(lse2 - peak))
+    lse = peak + tl.log(tl.exp(lse1 - peak) + tl.exp(lse2 - peak))
     merged = tl.where(has_prefix, tl.exp(lse1 - lse), 0.0) * out1 + tl.where(has_tail, tl.exp(lse2 - lse), 0.0) * out2
-    output_head = query_i * n_q + kv_head * group + head % group
+    output_head = query_i * N_Q + kv_head * GROUP + head % GROUP
     tl.store(
         Out + batch * stride_ob + output_head * stride_oh + offs * stride_od,
         merged.to(Out.dtype.element_ty),
@@ -369,12 +367,12 @@ def _merge_causal_tail(q_flat, k_cache, v_cache, out1, lse1, block_table, cache_
         out.stride(2),
         block_table.stride(0),
         block_table.stride(1),
-        n_q,
-        n_q // k_cache.shape[2],
         k_cache.shape[1],
         softmax_scale,
         DIM=dim,
         N_TAIL=n_tail,
+        N_Q=n_q,
+        GROUP=n_q // k_cache.shape[2],
         BLOCK_D=block_d,
         num_warps=4,
     )

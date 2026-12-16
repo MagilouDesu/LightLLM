@@ -17,17 +17,15 @@ class PagedFa3AttBackend(BaseAttBackend):
     def __init__(self, model, page_size=None):
         super().__init__(model=model)
         self.page_size = page_size or get_page_size()
-        self.get_page_table_buffer()
+        self.init_page_table_buffer()
 
-    def get_page_table_buffer(self):
-        model = self.model
-        if not hasattr(self, "_shared_page_table_buffer"):
-            shared_len = model.graph_max_batch_size * triton.cdiv(model.graph_max_len_in_batch, self.page_size)
-            self._shared_page_table_buffer = [
-                torch.empty(shared_len, dtype=torch.int32).to(get_current_device_id()),
-                torch.empty(shared_len, dtype=torch.int32).to(get_current_device_id()),
-            ]
-        return self._shared_page_table_buffer
+    def init_page_table_buffer(self):
+        if hasattr(self, "page_table_buffers"):
+            return
+        shared_len = self.model.graph_max_batch_size * triton.cdiv(self.model.graph_max_len_in_batch, self.page_size)
+        self.page_table_buffers = [
+            torch.empty(shared_len, dtype=torch.int32, device=get_current_device_id()) for _ in range(2)
+        ]
 
     def create_att_prefill_state(self, infer_state):
         return PagedFa3PrefillAttState(backend=self, infer_state=infer_state)
@@ -97,6 +95,8 @@ class PagedFa3PrefillAttState(BasePrefillAttState):
 
 @dataclasses.dataclass
 class PagedFa3DecodeAttState(BaseDecodeAttState):
+    needs_cu_seqlens = True
+
     cu_seqlens_q: torch.Tensor = None
     cu_seqlens_k: torch.Tensor = None
     page_table: torch.Tensor = None
@@ -127,6 +127,9 @@ class PagedFa3DecodeAttState(BaseDecodeAttState):
                     "paged_fa3 block verification requires mtp_dynamic_verify=False"
                 )
             self.causal = self.backend.uses_causal_attention()
+        elif args.mtp_dynamic_verify and not model.is_mtp_draft_model:
+            # 动态验证时每个请求的行数不同，逐行使用对应的页表和 KV 长度。
+            args_mtp_step = 0
 
         mtp_size = args_mtp_step + 1
         rows = self.infer_state.batch_size
@@ -137,33 +140,41 @@ class PagedFa3DecodeAttState(BaseDecodeAttState):
         last_rows = None
         b_kv_seq_len = None
         if args_mtp_step > 0:
-            b_q_seq_len = torch.full(
-                (att_batch_size,), mtp_size, dtype=torch.int32,
-                device=self.infer_state.b_seq_len.device,
-            )
-            if self.has_partial_block:
-                b_q_seq_len[-1:] = rows % mtp_size
-            last_rows = (torch.arange(att_batch_size, device=b_q_seq_len.device) * mtp_size + mtp_size - 1).clamp_max(rows - 1)
-            b_kv_seq_len = self.infer_state.b_seq_len.index_select(0, last_rows)
-            b1_cu_q_seq_len, b1_cu_kv_seq_len = gen_cumsum_pad0_tensor(b_q_seq_len, b_kv_seq_len)
-            self.cu_seqlens_q = b1_cu_q_seq_len.int()
-            self.cu_seqlens_k = b1_cu_kv_seq_len.int()
-        else:
+            device = self.infer_state.b_seq_len.device
+            if self.needs_cu_seqlens or self.has_partial_block:
+                last_rows = (torch.arange(att_batch_size, device=device) * mtp_size + mtp_size - 1).clamp_max(rows - 1)
+            else:
+                last_rows = slice(mtp_size - 1, rows, mtp_size)
+            b_kv_seq_len = self._select_group_tails(self.infer_state.b_seq_len, last_rows)
+            if self.needs_cu_seqlens:
+                b_q_seq_len = torch.full((att_batch_size,), mtp_size, dtype=torch.int32, device=device)
+                if self.has_partial_block:
+                    b_q_seq_len[-1:] = rows % mtp_size
+                b1_cu_q_seq_len, b1_cu_kv_seq_len = gen_cumsum_pad0_tensor(b_q_seq_len, b_kv_seq_len)
+                self.cu_seqlens_q = b1_cu_q_seq_len.int()
+                self.cu_seqlens_k = b1_cu_kv_seq_len.int()
+        elif self.needs_cu_seqlens:
             self.cu_seqlens_q = self.infer_state.b1_cu_q_seq_len.int()
             self.cu_seqlens_k = self.infer_state.b1_cu_kv_seq_len.int()
         return args_mtp_step, mtp_size, rows, att_batch_size, last_rows, b_kv_seq_len
+
+    @staticmethod
+    def _select_group_tails(tensor, last_rows):
+        if isinstance(last_rows, slice):
+            return tensor[last_rows]
+        return tensor.index_select(0, last_rows)
 
     def _init_page_table_state(self, args_mtp_step, att_batch_size, rows, last_rows, b_kv_seq_len):
         model = self.backend.model
         page_table_batch_size = rows if self.use_mtp_bnsd else att_batch_size
         table_len = triton.cdiv(self.infer_state.max_kv_seq_len, self.backend.page_size)
+        # 按实际页表行数复用缓冲区，分组草稿在图外也能保持固定行步长。
         if (
-            self.infer_state.batch_size <= model.graph_max_batch_size
+            page_table_batch_size <= model.graph_max_batch_size
             and self.infer_state.max_kv_seq_len <= model.graph_max_len_in_batch
         ):
-            page_buffer = self.backend.get_page_table_buffer()
             shared_table_len = triton.cdiv(model.graph_max_len_in_batch, self.backend.page_size)
-            self.page_table = page_buffer[self.infer_state.microbatch_index][
+            self.page_table = self.backend.page_table_buffers[self.infer_state.microbatch_index][
                 : page_table_batch_size * shared_table_len
             ].reshape(page_table_batch_size, shared_table_len)
         else:
@@ -176,7 +187,7 @@ class PagedFa3DecodeAttState(BaseDecodeAttState):
             page_table_req_idx = (
                 self.infer_state.b_req_idx
                 if self.use_mtp_bnsd
-                else self.infer_state.b_req_idx.index_select(0, last_rows)
+                else self._select_group_tails(self.infer_state.b_req_idx, last_rows)
             )
             page_table_copy(
                 page_table=self.page_table[:, :table_len],
@@ -184,7 +195,7 @@ class PagedFa3DecodeAttState(BaseDecodeAttState):
                 b_req_idx=page_table_req_idx,
                 page_size=self.backend.page_size,
             )
-            self.b_att_seq_len = b_kv_seq_len.contiguous()
+            self.b_att_seq_len = b_kv_seq_len
             self.decode_max_q_seq_len = args_mtp_step + 1
         else:
             page_table_copy(
@@ -198,10 +209,10 @@ class PagedFa3DecodeAttState(BaseDecodeAttState):
 
     def _init_noncausal_block_state(self, args_mtp_step, mtp_size, rows, last_rows, b_kv_seq_len):
         self.b_block_req_idx = (
-            self.infer_state.b_req_idx.index_select(0, last_rows)
+            self._select_group_tails(self.infer_state.b_req_idx, last_rows)
             if args_mtp_step > 0 else self.infer_state.b_req_idx
         )
-        self.b_att_seq_len = b_kv_seq_len.contiguous() if args_mtp_step > 0 else self.infer_state.b_seq_len
+        self.b_att_seq_len = b_kv_seq_len if args_mtp_step > 0 else self.infer_state.b_seq_len
         self.decode_max_q_seq_len = mtp_size
         self.block_max_kv_len = self.infer_state.max_kv_seq_len
         # CUDA/MetaX capture a static token table / packed gather of graph_max_len.
@@ -254,8 +265,6 @@ class PagedFa3DecodeAttState(BaseDecodeAttState):
             sink_weight = None
 
         if not self.causal:
-            if q.shape[0] != self.infer_state.batch_size:
-                raise ValueError("Unexpected GPU decode query shape for noncausal block")
             return self._block_decode_att(q, k, v, window_size, sink_weight, alloc_func)
 
         sm_scale = 1.0 / (q.shape[-1] ** 0.5)

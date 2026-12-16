@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, Callable
 import torch
 
 from lightllm.platform.base.attention import register_att_backend
+from lightllm.utils.device_utils import get_device_sm_count
 from lightllm.utils.envs_utils import get_env_start_args
 from lightllm.utils.log_utils import init_logger
 
@@ -585,12 +586,26 @@ class PagedFa3Int8KVAscendDecodeAttState(PagedFa3AscendDecodeAttState):
 )
 class PagedFa3Int8KVMacaAttBackend(PagedFa3MetaXAttBackend):
 
+    # 收集缓存前缀时复用 CPU 侧查询偏移。
+    needs_prefill_request_slices = True
+
     # Group fixed native-MTP verify rows to reuse their common INT8 KV prefix.
     supports_grouped_eagle_extend = True
 
     def __init__(self, model, page_size=None):
         super().__init__(model=model, page_size=page_size)
         self.quant_group_size = get_env_start_args().llm_kv_quant_group_size
+        self.dequant_chunk_tokens = int(
+            os.getenv("LIGHTLLM_MACA_INT8KV_DEQUANT_CHUNK_TOKENS", str(DEFAULT_MACA_DEQUANT_CHUNK_TOKENS))
+        )
+        if self.dequant_chunk_tokens <= 0:
+            raise ValueError("LIGHTLLM_MACA_INT8KV_DEQUANT_CHUNK_TOKENS must be greater than zero")
+        self.oneshot_max_bytes = int(
+            os.getenv("LIGHTLLM_MACA_INT8KV_ONESHOT_MAX_BYTES", str(DEFAULT_MACA_ONESHOT_MAX_BYTES))
+        )
+        self.use_oneshot_prefix = (
+            os.getenv("LIGHTLLM_MACA_INT8KV_PREFIX_ONESHOT", "1") != "0" and self.oneshot_max_bytes > 0
+        )
         if not callable(getattr(self.flash_attn, "flash_attn_func", None)):
             raise RuntimeError("MetaX INT8 KV prefill requires flash_attn_func.")
         logger.warning(
@@ -610,12 +625,32 @@ class PagedFa3Int8KVMacaAttBackend(PagedFa3MetaXAttBackend):
         return PagedFa3Int8KVMacaDecodeAttState(backend=self, infer_state=infer_state)
 
 
+def _prefer_maca_kvcache(prefix_len: int, q: torch.Tensor) -> bool:
+    if prefix_len >= 32768:
+        return True
+    q_len, n_q, head_dim = q.shape
+    if prefix_len < 1024 or head_dim != 256:
+        return False
+
+    # 256 维内核每头按 64 行分块。总长达到 32K 时放宽到两轮。
+    blocks = n_q * ((q_len + 63) // 64)
+    waves = 2 if prefix_len + q_len >= 32768 else 1
+    return blocks <= waves * get_device_sm_count()
+
+
+@dataclasses.dataclass
+class _PrefixChunk:
+    active: list[tuple[int, int, int, int]]
+    indices: torch.Tensor
+    tokens: int
+    max_q: int
+    max_k: int
+    offsets: torch.Tensor | None
+
+
 class PagedFa3Int8KVMacaPrefillAttState(PagedFa3PrefillAttState):
     request_slices: tuple = None
     max_prefix_len: int = 0
-    dequant_chunk_tokens: int = DEFAULT_MACA_DEQUANT_CHUNK_TOKENS
-    oneshot_max_bytes: int = DEFAULT_MACA_ONESHOT_MAX_BYTES
-    force_chunked_prefix: bool = False
 
     def init_state(self) -> None:
         infer = self.infer_state
@@ -628,47 +663,29 @@ class PagedFa3Int8KVMacaPrefillAttState(PagedFa3PrefillAttState):
         self.atten_mask = None
         self.request_slices = None
         self.max_prefix_len = 0
-        self.dequant_chunk_tokens = int(
-            os.getenv(
-                "LIGHTLLM_MACA_INT8KV_DEQUANT_CHUNK_TOKENS",
-                str(DEFAULT_MACA_DEQUANT_CHUNK_TOKENS),
-            )
-        )
-        if self.dequant_chunk_tokens <= 0:
-            raise ValueError(
-                "LIGHTLLM_MACA_INT8KV_DEQUANT_CHUNK_TOKENS must be greater than zero"
-            )
-        self.oneshot_max_bytes = int(
-            os.getenv(
-                "LIGHTLLM_MACA_INT8KV_ONESHOT_MAX_BYTES",
-                str(DEFAULT_MACA_ONESHOT_MAX_BYTES),
-            )
-        )
-        self.force_chunked_prefix = os.getenv(
-            "LIGHTLLM_MACA_INT8KV_PREFIX_ONESHOT", "1"
-        ) == "0"
+        self._prefix_chunks = None
         if self.prefix_total_token_num == 0:
             return
 
-        q_cu = infer.b1_cu_q_seq_len.detach().to("cpu", non_blocking=True)
-        prefix = infer.b_ready_cache_len.detach().to("cpu", non_blocking=True)
-        req_ids = infer.b_req_idx.detach().to("cpu", non_blocking=True)
-        torch.cuda.current_stream().synchronize()
-        q_cu = q_cu.tolist()
-        prefix = prefix.tolist()
-        req_ids = req_ids.tolist()
-        slices = []
+        slices = getattr(infer, "prefill_request_slices", None)
+        if slices is None:
+            q_cu = infer.b1_cu_q_seq_len.detach().to("cpu", non_blocking=True)
+            prefix = infer.b_ready_cache_len.detach().to("cpu", non_blocking=True)
+            req_ids = infer.b_req_idx.detach().to("cpu", non_blocking=True)
+            torch.cuda.current_stream().synchronize()
+            q_cu = q_cu.tolist()
+            slices = tuple(zip(q_cu[:-1], q_cu[1:], req_ids.tolist(), prefix.tolist()))
+        else:
+            # 路由切片与 GPU 偏移的请求顺序和长度一致。
+            self.cu_seqlens_k = infer.b1_cu_kv_seq_len.int()
         max_prefix_len = 0
-        for i, req_id in enumerate(req_ids):
-            q_start, q_end = int(q_cu[i]), int(q_cu[i + 1])
-            prefix_len = int(prefix[i])
+        for q_start, q_end, _, prefix_len in slices:
             if q_end <= q_start or prefix_len < 0:
                 raise ValueError(
                     f"Invalid prefill lengths: q_len={q_end - q_start}, prefix_len={prefix_len}"
                 )
             max_prefix_len = max(max_prefix_len, prefix_len)
-            slices.append((q_start, q_end, int(req_id), prefix_len))
-        self.request_slices = tuple(slices)
+        self.request_slices = slices
         self.max_prefix_len = max_prefix_len
 
     def _normal_prefill_att(
@@ -735,14 +752,11 @@ class PagedFa3Int8KVMacaPrefillAttState(PagedFa3PrefillAttState):
     ) -> torch.Tensor:
         n_q, head_dim = q.shape[-2:]
         n_kv = k_cache.shape[-2]
-        group_size = self.backend.quant_group_size
+        backend = self.backend
+        group_size = backend.quant_group_size
         total_kv_tokens = int(self.prefix_total_token_num) + int(q.shape[0])
         oneshot_bytes = total_kv_tokens * n_kv * head_dim * q.element_size() * 2
-        if (
-            not self.force_chunked_prefix
-            and self.oneshot_max_bytes > 0
-            and oneshot_bytes <= self.oneshot_max_bytes
-        ):
+        if backend.use_oneshot_prefix and oneshot_bytes <= backend.oneshot_max_bytes:
             return self._oneshot_prefix_prefill_att(
                 q=q,
                 fresh_k=fresh_k,
@@ -754,8 +768,10 @@ class PagedFa3Int8KVMacaPrefillAttState(PagedFa3PrefillAttState):
                 sm_scale=sm_scale,
                 alloc_func=alloc_func,
             )
-        chunk_tokens = min(self.dequant_chunk_tokens, max(self.max_prefix_len, 1))
-        req_to_token = self.infer_state.req_manager.req_to_token_indexs
+        if self._prefix_chunks is None:
+            self._prefix_chunks = self._build_prefix_chunks()
+        # 后续块的有效前缀只会减少，首块即为最大临时空间。
+        scratch_shape = (self._prefix_chunks[0].tokens, n_kv, head_dim)
         acc_out = alloc_func(q.shape, dtype=torch.float32, device=q.device)
         acc_lse = alloc_func((q.shape[0], n_q, 1), dtype=torch.float32, device=q.device)
         weighted_part = alloc_func(
@@ -764,24 +780,18 @@ class PagedFa3Int8KVMacaPrefillAttState(PagedFa3PrefillAttState):
             device=q.device,
         )
         n_req = len(self.request_slices)
-        k_scratch = alloc_func(
-            (n_req * chunk_tokens, n_kv, head_dim), dtype=q.dtype, device=q.device
-        )
-        v_scratch = alloc_func(
-            (n_req * chunk_tokens, n_kv, head_dim), dtype=q.dtype, device=q.device
-        )
+        k_scratch = alloc_func(scratch_shape, dtype=q.dtype, device=q.device)
+        v_scratch = alloc_func(scratch_shape, dtype=q.dtype, device=q.device)
         acc_initialized = [False] * n_req
 
-        for chunk_start in range(0, self.max_prefix_len, chunk_tokens):
+        for chunk in self._prefix_chunks:
             self._prefix_chunk_att(
                 q=q,
                 k_cache=k_cache,
                 k_scale=k_scale,
                 v_cache=v_cache,
                 v_scale=v_scale,
-                req_to_token=req_to_token,
-                chunk_start=chunk_start,
-                chunk_tokens=chunk_tokens,
+                chunk=chunk,
                 group_size=group_size,
                 sm_scale=sm_scale,
                 k_scratch=k_scratch,
@@ -835,7 +845,6 @@ class PagedFa3Int8KVMacaPrefillAttState(PagedFa3PrefillAttState):
         total_kv = int(self.prefix_total_token_num) + int(q.shape[0])
         k_pack = alloc_func((total_kv, n_kv, head_dim), dtype=q.dtype, device=q.device)
         v_pack = alloc_func((total_kv, n_kv, head_dim), dtype=q.dtype, device=q.device)
-        cu_k = [0]
         kv_off = 0
         max_kv = 0
         for q_start, q_end, req_id, prefix_len in self.request_slices:
@@ -854,14 +863,11 @@ class PagedFa3Int8KVMacaPrefillAttState(PagedFa3PrefillAttState):
             k_pack[kv_off + prefix_len : kv_off + prefix_len + q_len].copy_(fresh_k[q_start:q_end])
             v_pack[kv_off + prefix_len : kv_off + prefix_len + q_len].copy_(fresh_v[q_start:q_end])
             kv_off += prefix_len + q_len
-            cu_k.append(kv_off)
             max_kv = max(max_kv, prefix_len + q_len)
 
         infer = self.infer_state
-        # C500 上，单请求命中至少 32K 的前缀时，使用打包 KV 的快路径。
-        if len(self.request_slices) == 1 and self.max_prefix_len >= 32768:
-            # 打包后的 KV 只有一行，行号为 0，与原请求 ID 无关。
-            # Q 的首个累积偏移量固定为 0，可直接用作缓存行索引。
+        if len(self.request_slices) == 1 and _prefer_maca_kvcache(self.max_prefix_len, q):
+            # 单请求打包后仅有第 0 行，复用 Q 的起始偏移。
             return self.backend.flash_attn.flash_attn_with_kvcache(
                 q.unsqueeze(0),
                 k_pack.unsqueeze(0),
@@ -872,17 +878,18 @@ class PagedFa3Int8KVMacaPrefillAttState(PagedFa3PrefillAttState):
                 causal=True,
                 num_splits=1,
             ).squeeze(0)
-        cu_seqlens_k = getattr(infer, "b1_cu_kv_seq_len", None)
-        if cu_seqlens_k is None or int(cu_seqlens_k[-1]) != kv_off:
-            cu_seqlens_k = torch.tensor(cu_k, dtype=torch.int32, device=q.device)
-        else:
-            cu_seqlens_k = cu_seqlens_k.int()
+        if self.cu_seqlens_k is None:
+            # 缺少路由偏移时按实际打包顺序构造一次，后续层复用。
+            cu_k = [0]
+            for start, end, _, prefix in self.request_slices:
+                cu_k.append(cu_k[-1] + prefix + end - start)
+            self.cu_seqlens_k = torch.tensor(cu_k, dtype=torch.int32, device=q.device)
         return self.backend.flash_attn.flash_attn_varlen_func(
             q=q,
             k=k_pack,
             v=v_pack,
             cu_seqlens_q=self.cu_seqlens_q,
-            cu_seqlens_k=cu_seqlens_k,
+            cu_seqlens_k=self.cu_seqlens_k,
             max_seqlen_q=infer.max_q_seq_len,
             max_seqlen_k=max(max_kv, int(getattr(infer, "max_kv_seq_len", 0) or 0)),
             softmax_scale=sm_scale,
@@ -891,6 +898,36 @@ class PagedFa3Int8KVMacaPrefillAttState(PagedFa3PrefillAttState):
             softcap=0.0,
         )
 
+    def _build_prefix_chunks(self) -> list[_PrefixChunk]:
+        # 同一批次各层复用前缀槽位，单请求直接保留视图。
+        table = self.infer_state.req_manager.req_to_token_indexs
+        step = self.backend.dequant_chunk_tokens
+        chunks = []
+        for start in range(0, self.max_prefix_len, step):
+            active, views = [], []
+            cu_q, cu_k = [0], [0]
+            max_q = max_k = 0
+            for i, (q_start, q_end, req_id, prefix_len) in enumerate(self.request_slices):
+                if start >= prefix_len:
+                    continue
+                end = min(start + step, prefix_len)
+                q_len, k_len = q_end - q_start, end - start
+                active.append((i, q_start, q_end, q_len))
+                views.append(table[req_id, start:end])
+                cu_q.append(cu_q[-1] + q_len)
+                cu_k.append(cu_k[-1] + k_len)
+                max_q = max(max_q, q_len)
+                max_k = max(max_k, k_len)
+            offsets = None
+            indices = views[0]
+            if len(active) > 1:
+                indices = torch.cat(views)
+                offsets = torch.tensor(
+                    (cu_q, cu_k), dtype=torch.int32, device="cpu", pin_memory=table.device.type == "cuda"
+                ).to(table.device, non_blocking=True)
+            chunks.append(_PrefixChunk(active, indices, cu_k[-1], max_q, max_k, offsets))
+        return chunks
+
     def _prefix_chunk_att(
         self,
         q: torch.Tensor,
@@ -898,9 +935,7 @@ class PagedFa3Int8KVMacaPrefillAttState(PagedFa3PrefillAttState):
         k_scale: torch.Tensor,
         v_cache: torch.Tensor,
         v_scale: torch.Tensor,
-        req_to_token: torch.Tensor,
-        chunk_start: int,
-        chunk_tokens: int,
+        chunk: _PrefixChunk,
         group_size: int,
         sm_scale: float,
         k_scratch: torch.Tensor,
@@ -910,46 +945,25 @@ class PagedFa3Int8KVMacaPrefillAttState(PagedFa3PrefillAttState):
         weighted_part: torch.Tensor,
         acc_initialized: list[bool],
     ) -> None:
-        q_parts = []
-        idx_parts = []
-        cu_q = [0]
-        cu_k = [0]
-        active = []
-        max_q = 0
-        max_k = 0
-        for i, (q_start, q_end, req_id, prefix_len) in enumerate(self.request_slices):
-            if chunk_start >= prefix_len:
-                continue
-            chunk_end = min(prefix_len, chunk_start + chunk_tokens)
-            kv_len = chunk_end - chunk_start
-            q_len = q_end - q_start
-            q_parts.append(q[q_start:q_end])
-            idx_parts.append(req_to_token[req_id, chunk_start:chunk_end])
-            cu_q.append(cu_q[-1] + q_len)
-            cu_k.append(cu_k[-1] + kv_len)
-            active.append((i, q_start, q_end, q_len))
-            max_q = max(max_q, q_len)
-            max_k = max(max_k, kv_len)
-        if not active:
-            return
-
-        indices = idx_parts[0] if len(idx_parts) == 1 else torch.cat(idx_parts)
+        active = chunk.active
+        k_part = k_scratch[: chunk.tokens]
+        v_part = v_scratch[: chunk.tokens]
         gather_dequant_int8kv(
             k_cache,
             k_scale,
             v_cache,
             v_scale,
-            indices,
-            k_scratch[: cu_k[-1]],
-            v_scratch[: cu_k[-1]],
+            chunk.indices,
+            k_part,
+            v_part,
             group_size,
         )
         if len(active) == 1:
             i, q_start, q_end, q_len = active[0]
             part_out, part_lse = self._flash_with_lse(
-                q_parts[0],
-                k_scratch[: cu_k[-1]],
-                v_scratch[: cu_k[-1]],
+                q[q_start:q_end],
+                k_part,
+                v_part,
                 causal=False,
                 sm_scale=sm_scale,
             )
@@ -964,17 +978,19 @@ class PagedFa3Int8KVMacaPrefillAttState(PagedFa3PrefillAttState):
             acc_initialized[i] = True
             return
 
-        q_pack = torch.cat(q_parts)
-        cu_q_t = torch.tensor(cu_q, dtype=torch.int32, device=q.device)
-        cu_k_t = torch.tensor(cu_k, dtype=torch.int32, device=q.device)
+        # 连续请求可直接切片，只有中间跳过请求时才重新拼接。
+        if active[-1][0] - active[0][0] + 1 == len(active):
+            q_pack = q[active[0][1] : active[-1][2]]
+        else:
+            q_pack = torch.cat([q[start:end] for _, start, end, _ in active])
         part_out, part_lse = self._flash_varlen_with_lse(
             q_pack,
-            k_scratch[: cu_k[-1]],
-            v_scratch[: cu_k[-1]],
-            cu_q_t,
-            cu_k_t,
-            max_q,
-            max_k,
+            k_part,
+            v_part,
+            chunk.offsets[0],
+            chunk.offsets[1],
+            chunk.max_q,
+            chunk.max_k,
             sm_scale,
             causal=False,
         )
@@ -1064,6 +1080,20 @@ class PagedFa3Int8KVMacaPrefillAttState(PagedFa3PrefillAttState):
 class PagedFa3Int8KVMacaDecodeAttState(PagedFa3DecodeAttState):
 
     supports_noncausal_block = True
+    # 融合解码算子直接读取各请求的 KV 长度。
+    needs_cu_seqlens = False
+
+    def init_state(self):
+        from lightllm.common.basemodel.triton_kernel.att.decode_att.int8kv.maca_int8kv_flash_decoding import (
+            _uses_fp16_dot,
+        )
+
+        super().init_state()
+        if not _uses_fp16_dot(self.backend.model.data_type):
+            # 保留 C500 原生点积的舍入方式。
+            self.b_att_seq_len = self.b_att_seq_len.contiguous()
+            if self.b_block_req_idx is not None:
+                self.b_block_req_idx = self.b_block_req_idx.contiguous()
 
     def _normal_decode_att(
         self,
@@ -1090,14 +1120,14 @@ class PagedFa3Int8KVMacaDecodeAttState(PagedFa3DecodeAttState):
 
         att_batch_size = self.page_table.shape[0] if self.causal else self.b_block_req_idx.shape[0]
         expected_tokens = att_batch_size * self.decode_max_q_seq_len
-        if q.shape[0] > expected_tokens or (q.shape[0] != expected_tokens and not self.has_partial_block):
+        if q.shape[0] != self.infer_state.batch_size:
             raise ValueError(
                 "Unexpected MetaX INT8 KV decode query shape: "
                 f"q tokens={q.shape[0]}, batch={att_batch_size}, "
                 f"q_len={self.decode_max_q_seq_len}"
             )
 
-        if q.shape[0] < expected_tokens:
+        if self.has_partial_block:
             # Only the final graph HOLD group may be partial. Pad unused rows;
             # real request blocks retain the same fixed-width layout.
             padded_q = alloc_func((expected_tokens, *q.shape[1:]), dtype=q.dtype, device=q.device)

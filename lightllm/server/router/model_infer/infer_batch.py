@@ -22,7 +22,7 @@ from lightllm.utils.device_utils import get_target_device
 from lightllm.server.req_id_generator import convert_sub_id_to_group_id
 from lightllm.server.multimodal_params import MultimodalParams
 from lightllm.utils.custom_kernel_utis import custom_cat
-from lightllm.utils.envs_utils import get_env_start_args, get_page_size
+from lightllm.utils.envs_utils import can_reuse_local_small_pages, get_env_start_args, get_page_size
 from lightllm.server.pd_io_struct import PDDecodeNodeInfo
 from lightllm.server.embed_cache.embed_cache_client import CpuEmbedCacheClient
 from lightllm.server.router.model_infer.infer_req_ext import FinalTokenMetadataExt, PromptSelectedLogprobsExt
@@ -47,6 +47,8 @@ class InferenceContext:
     cpu_kv_cache_stream: Any = None  # 用 cpu kv cache 操作的 stream
     is_linear_att_mixed_model: bool = False  # 标记模型是否是full att 混合 linear att 的混合模型。
     token_lookback_depth: int = 0
+    needs_prefill_request_slices: bool = False
+    allow_small_page_reuse: bool = False
 
     def register(
         self,
@@ -73,6 +75,10 @@ class InferenceContext:
         self.is_linear_att_mixed_model = isinstance(self.req_manager, ReqManagerForMamba)
 
         self.platform_backend = get_backend()
+        self.needs_prefill_request_slices = getattr(
+            backend.model.prefill_att_backend, "needs_prefill_request_slices", False
+        )
+        self.allow_small_page_reuse = can_reuse_local_small_pages(self.args)
         self.pd_attention_manager = getattr(backend.model, "att_state_manager", None) if backend.is_pd_mode else None
         self.state_prefix_cache = None
         if (
@@ -155,6 +161,8 @@ class InferenceContext:
             else:
                 self._linear_att_free_req(free_token_index=free_token_index, req=req)
                 assert len(req.linear_att_len_to_big_page_id) == 0
+        req.__dict__.pop("_maca_pd_mem_indexes", None)
+        req.__dict__.pop("_maca_pd_mem_base", None)
         # 下次重新命中缓存时，要重新收集这段前缀的尾巴。
         req.token_lookback_taken = False
         req.cur_kv_len = 0
@@ -742,17 +750,16 @@ class InferReq:
                         big_page_buffer_idx=share_node.big_page_buffer_idx, req=self
                     )
                 else:
-                    # 小页匹配
-                    if big_page_is_disable:
-                        # 如果 大页本质是被禁用的，可以直接使用小页的匹配结果
+                    # 启用大页时，只有完整命中且页对齐的小页才能直接复用。
+                    if big_page_is_disable or (
+                        g_infer_context.allow_small_page_reuse
+                        and kv_len == self.linear_att_cache_len
+                        and kv_len % get_page_size() == 0
+                    ):
                         self.shared_kv_node = share_node
-                        ready_cache_len = share_node.node_prefix_total_len
-                        # 从 cpu 到 gpu 是流内阻塞操作
-                        g_infer_context.req_manager.req_to_token_indexs[self.req_idx, 0:ready_cache_len] = value_tensor
-                        self.cur_kv_len = int(ready_cache_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
-                        self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
-                        assert self.tail_linear_att_small_page_buffer_id is None
-                        # 恢复linear att 状态
+                        g_infer_context.req_manager.req_to_token_indexs[self.req_idx, :kv_len] = value_tensor
+                        self.cur_kv_len = int(kv_len)
+                        self.shm_req.prompt_cache_len = self.cur_kv_len
                         g_infer_context.req_manager.copy_small_page_buffer_to_linear_att_state(
                             req=self,
                             linear_att_small_page_buffers=g_infer_context.radix_cache.linear_att_small_page_buffers,

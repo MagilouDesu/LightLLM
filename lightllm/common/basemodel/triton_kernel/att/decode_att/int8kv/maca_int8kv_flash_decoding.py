@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import os
+from functools import lru_cache
 from typing import Optional
 
 import torch
@@ -13,15 +14,6 @@ from lightllm.common.triton_utils.autotuner import autotune
 
 def _next_pow2(n: int) -> int:
     return 1 if n <= 1 else 1 << (n - 1).bit_length()
-
-
-def _align_block_d(head_dim: int, group_size: int) -> int:
-    if group_size <= 0:
-        raise ValueError(f"quant_group_size must be > 0, got {group_size}")
-    block_d = _next_pow2(head_dim)
-    while block_d % group_size != 0:
-        block_d *= 2
-    return block_d
 
 
 def _q_rows(q_len: int, gqa: int) -> int:
@@ -37,9 +29,9 @@ def _default_run_config() -> dict:
     }
 
 
-def _fp16_dot_enabled(q_dtype: torch.dtype) -> bool:
-    enabled = os.getenv("LIGHTLLM_INT8KV_FP16_DOT", "1").lower() in ["on", "true", "1"]
-    return enabled and q_dtype in (torch.bfloat16, torch.float16)
+@lru_cache(maxsize=1)
+def _fp16_dot_enabled() -> bool:
+    return os.getenv("LIGHTLLM_INT8KV_FP16_DOT", "1").lower() in ("on", "true", "1")
 
 
 def _split_count(batch_size: int, max_kv_len: int, block_seq: int) -> int:
@@ -227,18 +219,31 @@ def _fwd_int8kv_decode_stage1(
 
 
 @triton.jit
-def _load_verify_tile(
+def _load_kv_tile(
     k_ptrs, ks_ptrs, v_ptrs, vs_ptrs, page_base, last_offset, tile_start,
     stride_k_t: tl.constexpr, stride_ks_t: tl.constexpr, stride_v_t: tl.constexpr, stride_vs_t: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    # 尾页中最后一个有效槽位之后的 scale 可能是 NaN。
-    slots = page_base + tl.minimum(tile_start + tl.arange(0, BLOCK_N), last_offset)
-    k = tl.load(k_ptrs + slots[None, :] * stride_k_t)
-    ks = tl.load(ks_ptrs + slots[None, :] * stride_ks_t)
-    v = tl.load(v_ptrs + slots[:, None] * stride_v_t)
-    vs = tl.load(vs_ptrs + slots[:, None] * stride_vs_t)
+    # 页基址与页内偏移分开计算，保留 64 位寻址。
+    # 页内偏移已取模，尾页需屏蔽无效的 NaN 缩放值。
+    slots = tl.minimum(tile_start + tl.arange(0, BLOCK_N), last_offset).to(tl.int64)
+    k = tl.load(k_ptrs + page_base * stride_k_t + slots[None, :] * stride_k_t)
+    ks = tl.load(ks_ptrs + page_base * stride_ks_t + slots[None, :] * stride_ks_t)
+    v = tl.load(v_ptrs + page_base * stride_v_t + slots[:, None] * stride_v_t)
+    vs = tl.load(vs_ptrs + page_base * stride_vs_t + slots[:, None] * stride_vs_t)
     return k, ks, v, vs
+
+
+@triton.jit
+def _dequant_tile(data, scales, GROUP_SHIFT: tl.constexpr):
+    scale = scales.to(tl.float16)
+    # 小组用 join 在通道内复制缩放值，大组直接广播，避免多级展开。
+    if GROUP_SHIFT <= 3:
+        for _ in tl.static_range(GROUP_SHIFT):
+            scale = tl.join(scale, scale)
+    else:
+        scale = tl.broadcast_to(scale[:, :, None], (data.shape[0], scale.shape[1], 1 << GROUP_SHIFT))
+    return data.to(tl.float16) * tl.reshape(scale, data.shape)
 
 
 @triton.jit
@@ -279,6 +284,8 @@ def _fwd_int8kv_decode_stage1_fp16(
     stride_lse_h,
     stride_lse_s,
     sliding_left,
+    SEQLEN_STRIDE: tl.constexpr,
+    REQ_INDEX_STRIDE: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_D: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -286,21 +293,22 @@ def _fwd_int8kv_decode_stage1_fp16(
     Q_ROWS: tl.constexpr,
     GQA: tl.constexpr,
     N_Q: tl.constexpr,
-    GROUP_SIZE: tl.constexpr,
+    GROUP_SHIFT: tl.constexpr,
     NUM_GROUPS: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     CAUSAL: tl.constexpr,
     USE_TOKEN_TABLE: tl.constexpr,
     USE_SLIDING_WINDOW: tl.constexpr,
-    PREFETCH_THREE: tl.constexpr = False,
+    PREFETCH_PAGES: tl.constexpr,
 ):
+    GROUP_SIZE: tl.constexpr = 1 << GROUP_SHIFT
     cur_batch = tl.program_id(0)
     cur_kv_head = tl.program_id(1)
     split_id = tl.program_id(2)
     n_splits = tl.num_programs(2)
 
-    table_row = tl.load(Token_req_indices + cur_batch) if USE_TOKEN_TABLE else cur_batch
-    kv_len = tl.load(B_seqlen + cur_batch)
+    table_row = tl.load(Token_req_indices + cur_batch * REQ_INDEX_STRIDE) if USE_TOKEN_TABLE else cur_batch
+    kv_len = tl.load(B_seqlen + cur_batch * SEQLEN_STRIDE)
     n_kv_blocks = tl.cdiv(kv_len, PAGE_SIZE)
     if split_id >= n_kv_blocks:
         return
@@ -315,6 +323,9 @@ def _fwd_int8kv_decode_stage1_fp16(
     offs_g = tl.arange(0, NUM_GROUPS)
     d_mask = offs_d < HEAD_DIM
     g_mask = offs_g < (HEAD_DIM // GROUP_SIZE)
+
+    # 窄 tile 先按列累加，循环结束后再归约分母，限制额外的 FP32 累加器大小。
+    defer_sum: tl.constexpr = (BLOCK_N == 16) & (Q_ROWS >= 32) & (Q_ROWS <= 64)
 
     offs_row = tl.arange(0, Q_ROWS)
     q_valid = offs_row < (Q_LEN * GQA)
@@ -338,14 +349,7 @@ def _fwd_int8kv_decode_stage1_fp16(
     acc = tl.zeros([Q_ROWS, BLOCK_D], dtype=tl.float32)
     # 使用有限的初始值，避免沐曦上部分 D=128 长序列的编译结果因 -inf - (-inf) 产生 NaN。
     m_i = tl.zeros([Q_ROWS], dtype=tl.float32) - 1.0e10
-    verify_tile: tl.constexpr = (
-        ((PREFETCH_THREE & (Q_LEN == 3)) | (Q_LEN == 4)) & (GQA == 6) & (HEAD_DIM == 256)
-        & (BLOCK_N == 16) & (PAGE_SIZE == 128) & (GROUP_SIZE == 8)
-        & (not USE_TOKEN_TABLE) & (not USE_SLIDING_WINDOW)
-    )
-    # 三行 verify 复用四行的 KV 预取，但保留逐 tile 的 softmax 归约顺序。
-    lane_denominator: tl.constexpr = verify_tile and Q_LEN == 4
-    if lane_denominator:
+    if defer_sum:
         lane_sums = tl.full((Q_ROWS, BLOCK_N), 0, tl.float32)
     else:
         l_i = tl.zeros([Q_ROWS], dtype=tl.float32)
@@ -355,45 +359,65 @@ def _fwd_int8kv_decode_stage1_fp16(
     k_features = offs_d[:, None]
     k_groups = offs_g[:, None]
     v_groups = offs_g[None, :]
-    if verify_tile:
-        # 每个 lane 加载 8 个 K 特征。成对加载 scale 可减少加载与 FP16 反量化之间的寄存器交换。
+    if PREFETCH_PAGES:
         k_features = tl.max_contiguous(k_features, (8, 1))
-        k_groups = tl.max_contiguous(k_groups, (2, 1))
-        v_groups = tl.max_contiguous(v_groups, (1, 2))
+        k_groups = tl.max_contiguous(k_groups, (1, 1))
+        if NUM_GROUPS >= 2:
+            v_groups = tl.max_contiguous(v_groups, (1, 2))
     k_ptrs = K + cur_kv_head * stride_k_h + k_features * stride_k_d
     ks_ptrs = K_scale + cur_kv_head * stride_ks_h + k_groups * stride_ks_g
     v_ptrs = V + cur_kv_head * stride_v_h + offs_d[None, :] * stride_v_d
     vs_ptrs = V_scale + cur_kv_head * stride_vs_h + v_groups * stride_vs_g
 
-    for local_block in range(split_id, span_blocks, n_splits):
-        kv_block = block_bias + local_block
-        block_start = kv_block * PAGE_SIZE
-        block_end = tl.minimum(kv_len, block_start + PAGE_SIZE)
-        n_tiles = tl.cdiv(block_end - block_start, BLOCK_N)
-        offs_n0 = block_start + tl.arange(0, BLOCK_N)
-        if not USE_TOKEN_TABLE:
-            block_id = tl.load(Page_table + cur_batch * stride_pt_b + kv_block * stride_pt_p).to(tl.int64)
-            page_base = block_id * PAGE_SIZE
-        if verify_tile:
-            last_offset = block_end - block_start - 1
-            next_k, next_ks, next_v, next_vs = _load_verify_tile(
-                k_ptrs, ks_ptrs, v_ptrs, vs_ptrs, page_base, last_offset, 0,
-                stride_k_t, stride_ks_t, stride_v_t, stride_vs_t, BLOCK_N,
-            )
-        for tile in range(0, n_tiles):
-            offs_n = offs_n0 + tile * BLOCK_N
-            n_mask = offs_n < block_end
-            if USE_TOKEN_TABLE:
-                # Block draft 的临时槽位可能不满足物理页对齐。
-                # 根据 token 槽位精确读取，省去展开 INT8 KV 缓存。
-                kv_loc = tl.load(Page_table + table_row * stride_pt_b + offs_n * stride_pt_p,
-                                 mask=n_mask, other=0).to(tl.int64)
-            elif not verify_tile:
-                kv_loc = page_base + (offs_n - block_start)
+    # 两条路径均按 split_id + i * n_splits 的顺序遍历页。
+    TILES_PER_PAGE: tl.constexpr = PAGE_SIZE // BLOCK_N
+    if PREFETCH_PAGES:
+        page_count = tl.cdiv(span_blocks - split_id, n_splits)
+        last_page = split_id + (page_count - 1) * n_splits
+        last_len = tl.minimum(kv_len - last_page * PAGE_SIZE, PAGE_SIZE)
+        n_tiles = (page_count - 1) * TILES_PER_PAGE + tl.cdiv(last_len, BLOCK_N)
+        page_table = Page_table + cur_batch * stride_pt_b
+        first_page = tl.load(page_table + split_id * stride_pt_p).to(tl.int64)
+        first_last_offset = kv_len - split_id * PAGE_SIZE - 1
+        next_k, next_ks, next_v, next_vs = _load_kv_tile(
+            k_ptrs, ks_ptrs, v_ptrs, vs_ptrs, first_page * PAGE_SIZE, first_last_offset, 0,
+            stride_k_t, stride_ks_t, stride_v_t, stride_vs_t, BLOCK_N,
+        )
+        # 内层已覆盖整个 split，外层只执行一次。
+        begin, end, step = 0, 1, 1
+    else:
+        begin, end, step = split_id, span_blocks, n_splits
 
-            if verify_tile:
-                k_i8, k_s = next_k, next_ks
+    for local_block in range(begin, end, step):
+        if not PREFETCH_PAGES:
+            kv_block = block_bias + local_block
+            block_start = kv_block * PAGE_SIZE
+            block_end = tl.minimum(kv_len, block_start + PAGE_SIZE)
+            n_tiles = tl.cdiv(block_end - block_start, BLOCK_N)
+            offs_n0 = block_start + tl.arange(0, BLOCK_N)
+            if not USE_TOKEN_TABLE:
+                block_id = tl.load(Page_table + cur_batch * stride_pt_b + kv_block * stride_pt_p).to(tl.int64)
+                page_base = block_id * PAGE_SIZE
+        for tile in range(0, n_tiles):
+            if PREFETCH_PAGES:
+                page = split_id + (tile // TILES_PER_PAGE) * n_splits
+                offs_n = page * PAGE_SIZE + (tile % TILES_PER_PAGE) * BLOCK_N + tl.arange(0, BLOCK_N)
+                n_mask = offs_n < kv_len
+                # 计算当前块前预取下一页，末次预取止于当前分片尾页。
+                next_tile = tile + 1
+                next_page = tl.minimum(split_id + (next_tile // TILES_PER_PAGE) * n_splits, last_page)
+                next_page_id = tl.load(page_table + next_page * stride_pt_p).to(tl.int64)
+                k = tl.trans(_dequant_tile(tl.trans(next_k), tl.trans(next_ks), GROUP_SHIFT))
             else:
+                offs_n = offs_n0 + tile * BLOCK_N
+                n_mask = offs_n < block_end
+                if USE_TOKEN_TABLE:
+                    # Block draft 的临时槽位可能不满足物理页对齐，按 token 槽位精确读取。
+                    kv_loc = tl.load(
+                        Page_table + table_row * stride_pt_b + offs_n * stride_pt_p, mask=n_mask, other=0
+                    ).to(tl.int64)
+                else:
+                    kv_loc = page_base + (offs_n - block_start)
                 k_i8 = tl.load(
                     k_ptrs + kv_loc[None, :] * stride_k_t,
                     mask=n_mask[None, :] & d_mask[:, None],
@@ -404,21 +428,31 @@ def _fwd_int8kv_decode_stage1_fp16(
                     mask=n_mask[None, :] & g_mask[:, None],
                     other=0.0,
                 )
-            k_i8 = tl.reshape(k_i8, (NUM_GROUPS, GROUP_SIZE, BLOCK_N))
-            k_s = tl.reshape(k_s, (NUM_GROUPS, 1, BLOCK_N))
-            k = tl.reshape((k_i8.to(tl.float16) * k_s.to(tl.float16)), (BLOCK_D, BLOCK_N))
+                k_i8 = tl.reshape(k_i8, (NUM_GROUPS, GROUP_SIZE, BLOCK_N))
+                k_s = tl.reshape(k_s, (NUM_GROUPS, 1, BLOCK_N))
+                k = tl.reshape((k_i8.to(tl.float16) * k_s.to(tl.float16)), (BLOCK_D, BLOCK_N))
 
             qk = tl.dot(q_dot, k, out_dtype=tl.float32) * sm_scale
-            vis = n_mask[None, :] & q_valid[:, None]
-            if CAUSAL:
-                vis = vis & (offs_n[None, :] < (q_pos[:, None] + 1))
+            # 跨页预取不使用滑窗，q_pos 已限定 KV 上界。
+            if PREFETCH_PAGES and CAUSAL:
+                vis = q_valid[:, None] & (offs_n[None, :] <= q_pos[:, None])
+            else:
+                vis = n_mask[None, :] & q_valid[:, None]
+                if CAUSAL:
+                    vis = vis & (offs_n[None, :] < (q_pos[:, None] + 1))
             if USE_SLIDING_WINDOW:
                 win_lo = tl.maximum(q_pos - sliding_left, 0)
                 vis = vis & (offs_n[None, :] >= win_lo[:, None])
             qk = tl.where(vis, qk, -1.0e10)
 
-            if verify_tile:
-                v_i8, v_s = next_v, next_vs
+            if PREFETCH_PAGES:
+                v = _dequant_tile(next_v, next_vs, GROUP_SHIFT)
+                # 末次预取仅读一个有效槽位，避免重复加载尾页。
+                next_last_offset = tl.where(next_tile < n_tiles, kv_len - next_page * PAGE_SIZE - 1, 0)
+                next_k, next_ks, next_v, next_vs = _load_kv_tile(
+                    k_ptrs, ks_ptrs, v_ptrs, vs_ptrs, next_page_id * PAGE_SIZE, next_last_offset,
+                    (next_tile % TILES_PER_PAGE) * BLOCK_N, stride_k_t, stride_ks_t, stride_v_t, stride_vs_t, BLOCK_N,
+                )
             else:
                 v_i8 = tl.load(
                     v_ptrs + kv_loc[:, None] * stride_v_t,
@@ -430,13 +464,6 @@ def _fwd_int8kv_decode_stage1_fp16(
                     mask=n_mask[:, None] & g_mask[None, :],
                     other=0.0,
                 )
-            if verify_tile:
-                # 在 C500 上，让每组 8 个 V 特征和对应的 scale 保持相同布局。
-                scale = v_s.to(tl.float16)
-                for _ in tl.static_range(3):
-                    scale = tl.join(scale, scale)
-                v = v_i8.to(tl.float16) * tl.reshape(scale, (BLOCK_N, BLOCK_D))
-            else:
                 v_i8 = tl.reshape(v_i8, (BLOCK_N, NUM_GROUPS, GROUP_SIZE))
                 v_s = tl.reshape(v_s, (BLOCK_N, NUM_GROUPS, 1))
                 v = tl.reshape((v_i8.to(tl.float16) * v_s.to(tl.float16)), (BLOCK_N, BLOCK_D))
@@ -446,24 +473,20 @@ def _fwd_int8kv_decode_stage1_fp16(
             alpha = tl.exp(m_i - new_max)
             p = tl.where(vis, tl.exp(qk - new_max[:, None]), 0.0)
             acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), v, out_dtype=tl.float32)
-            if lane_denominator:
+            if defer_sum:
                 lane_sums = lane_sums * alpha[:, None] + p
             else:
                 l_i = l_i * alpha + tl.sum(p, axis=1)
-            if verify_tile:
-                next_k, next_ks, next_v, next_vs = _load_verify_tile(
-                    k_ptrs, ks_ptrs, v_ptrs, vs_ptrs, page_base, last_offset, (tile + 1) * BLOCK_N,
-                    stride_k_t, stride_ks_t, stride_v_t, stride_vs_t, BLOCK_N,
-                )
             m_i = new_max
 
-    if lane_denominator:
+    if defer_sum:
         l_i = tl.sum(lane_sums, axis=1)
 
-    out_head = q_s * N_Q + q_head
+    # 每卡只有一个 KV 头时，行号即输出头号。
+    out_head = offs_row if N_Q == GQA else q_s * N_Q + q_head
     l_safe = tl.where(l_i == 0, 1.0, l_i)
     lse = tl.where(l_i == 0, -1.0e10, m_i + tl.log(l_i))
-    if lane_denominator:
+    if defer_sum:
         normalized = acc * (1.0 / l_safe)[:, None]
     else:
         normalized = acc / l_safe[:, None]
@@ -477,6 +500,18 @@ def _fwd_int8kv_decode_stage1_fp16(
         lse,
         mask=q_valid,
     )
+
+
+@triton.jit
+def _merge_split(mid, lse, split, stride_mid_s, stride_lse_s, d_mask, acc, m_i, l_i):
+    tv = tl.load(mid + split * stride_mid_s, mask=d_mask, other=0.0).to(tl.float32)
+    tlogic = tl.load(lse + split * stride_lse_s)
+    new_max = tl.maximum(m_i, tlogic)
+    alpha = tl.exp(m_i - new_max)
+    beta = tl.exp(tlogic - new_max)
+    acc = acc * alpha + beta * tv
+    l_i = l_i * alpha + beta
+    return acc, new_max, l_i
 
 
 @triton.jit(do_not_specialize=["n_splits"])
@@ -496,35 +531,38 @@ def _fwd_int8kv_decode_stage2(
     stride_o_h,
     stride_o_d,
     n_splits,
+    SEQLEN_STRIDE: tl.constexpr,
     N_Q: tl.constexpr,
     BLOCK_D: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
+    UNROLL: tl.constexpr,
 ):
     cur_batch = tl.program_id(0)
     cur_out_head = tl.program_id(1)
-    kv_len = tl.load(B_seqlen + cur_batch)
+    kv_len = tl.load(B_seqlen + cur_batch * SEQLEN_STRIDE)
     used = tl.minimum(tl.cdiv(kv_len, PAGE_SIZE), n_splits)
 
     offs_d = tl.arange(0, BLOCK_D)
+    if BLOCK_D < HEAD_DIM:
+        offs_d += tl.program_id(2) * BLOCK_D
     d_mask = offs_d < HEAD_DIM
     acc = tl.zeros([BLOCK_D], dtype=tl.float32)
     m_i = -1.0e10
     l_i = 0.0
 
-    for split in range(0, used):
-        tv = tl.load(
-            Mid_O + cur_batch * stride_mid_b + cur_out_head * stride_mid_h + split * stride_mid_s + offs_d,
-            mask=d_mask,
-            other=0.0,
-        ).to(tl.float32)
-        tlogic = tl.load(Mid_LSE + cur_batch * stride_lse_b + cur_out_head * stride_lse_h + split * stride_lse_s)
-        new_max = tl.maximum(m_i, tlogic)
-        alpha = tl.exp(m_i - new_max)
-        beta = tl.exp(tlogic - new_max)
-        acc = acc * alpha + beta * tv
-        l_i = l_i * alpha + beta
-        m_i = new_max
+    mid = Mid_O + cur_batch * stride_mid_b + cur_out_head * stride_mid_h + offs_d
+    lse = Mid_LSE + cur_batch * stride_lse_b + cur_out_head * stride_lse_h
+    # 整组展开，尾组只读有效项，保持分片归约顺序。
+    start = 0
+    if UNROLL:
+        start = used // 8 * 8
+        for first in range(0, start, 8):
+            for inner in tl.static_range(8):
+                split = first + inner
+                acc, m_i, l_i = _merge_split(mid, lse, split, stride_mid_s, stride_lse_s, d_mask, acc, m_i, l_i)
+    for split in range(start, used):
+        acc, m_i, l_i = _merge_split(mid, lse, split, stride_mid_s, stride_lse_s, d_mask, acc, m_i, l_i)
 
     q_s = cur_out_head // N_Q
     q_h = cur_out_head % N_Q
@@ -534,6 +572,10 @@ def _fwd_int8kv_decode_stage2(
         acc / l_safe,
         mask=d_mask,
     )
+
+
+def _uses_fp16_dot(dtype: torch.dtype) -> bool:
+    return _fp16_dot_enabled() and dtype in (torch.bfloat16, torch.float16)
 
 
 def _int8_decode_configs():
@@ -591,13 +633,17 @@ def int8kv_flash_decode(
 ) -> torch.Tensor:
     """对分页 INT8 KV 执行 decode，也可按请求的实际 token 槽位读取。
 
+    quant_group_size 必须是能整除 head_dim 的正整数且为 2 的幂。
     传入 token_req_indices 时，page_table 保存完整的请求到 token 槽位映射，
     每个 batch 行按请求 ID 取槽位。计算仍按 page_size 划分，缓存槽位可以是离散的。
+    cache_seqlens 和 token_req_indices 支持非连续的一维视图。
     """
     batch, q_len, n_q, head_dim = q.shape
     n_kv = k.shape[1]
     if n_q % n_kv != 0:
         raise ValueError(f"H_Q={n_q} must be divisible by H_KV={n_kv}")
+    if quant_group_size <= 0 or quant_group_size & (quant_group_size - 1):
+        raise ValueError(f"quant_group_size must be a positive power of two, got {quant_group_size}")
     if head_dim % quant_group_size != 0:
         raise ValueError(f"head_dim {head_dim} is not divisible by group {quant_group_size}")
     gqa = n_q // n_kv
@@ -624,13 +670,25 @@ def int8kv_flash_decode(
     n_splits = cfg["n_splits"] if cfg.get("n_splits") else _split_count(batch, max_kv_len, page_size)
     n_splits = max(1, n_splits)
 
-    block_d = _align_block_d(head_dim, quant_group_size)
+    block_d = _next_pow2(head_dim)
     num_groups = block_d // quant_group_size
-    q_rows = _q_rows(q_len, gqa)
     n_out_head = q_len * n_q
+    q_rows = _q_rows(q_len, gqa)
+    fp16_dot = _uses_fp16_dot(q.dtype)
+
+    # 小批次按特征并行合并，保持分片归约顺序。
+    unroll_merge = fp16_dot and head_dim == 256 and q_len in (1, 4)
+    merge_parts = 1
+    if unroll_merge:
+        heads = batch * n_out_head
+        merge_parts = 4 if heads <= 96 else 2 if heads <= 192 else 1
 
     mid_o = alloc_func((batch, n_out_head, n_splits, block_d), dtype=q.dtype, device=q.device)
-    mid_lse = alloc_func((batch, n_out_head, n_splits), dtype=torch.float32, device=q.device)
+    if unroll_merge and merge_parts == 1:
+        # 相邻程序沿批次写入 LSE，转置仅改变视图。
+        mid_lse = alloc_func((n_splits, n_out_head, batch), dtype=torch.float32, device=q.device).transpose(0, 2)
+    else:
+        mid_lse = alloc_func((batch, n_out_head, n_splits), dtype=torch.float32, device=q.device)
     if out is None:
         out = alloc_func(q.shape, dtype=q.dtype, device=q.device)
 
@@ -638,10 +696,26 @@ def int8kv_flash_decode(
     use_causal = bool(causal) and q_len > 1
 
     grid = (batch, n_kv, n_splits)
-    if _fp16_dot_enabled(q.dtype):
+    seqlen_stride = 1
+    if fp16_dot:
         stage1_call = _fwd_int8kv_decode_stage1_fp16
+        seqlen_stride = cache_seqlens.stride(0)
+        # 预取从第 0 页开始，按页内连续槽位读取完整特征。
+        can_prefetch = token_req_indices is None and not use_swa and head_dim == block_d
+        # C500 实测，KV 块或输出累加器过大时，逐页加载更快。
+        prefetch_pages = can_prefetch and block_n * block_d <= 4096 and q_rows * block_d <= 8192
+        stage1_kwargs = {
+            "SEQLEN_STRIDE": seqlen_stride,
+            "REQ_INDEX_STRIDE": token_req_indices.stride(0) if token_req_indices is not None else 1,
+            "GROUP_SHIFT": quant_group_size.bit_length() - 1,
+            "PREFETCH_PAGES": prefetch_pages,
+        }
     else:
         stage1_call = _fwd_int8kv_decode_stage1
+        stage1_kwargs = {"GROUP_SIZE": quant_group_size}
+        cache_seqlens = cache_seqlens.contiguous()
+        if token_req_indices is not None:
+            token_req_indices = token_req_indices.contiguous()
     stage1_call[grid](
         q,
         k,
@@ -686,7 +760,6 @@ def int8kv_flash_decode(
         Q_ROWS=q_rows,
         GQA=gqa,
         N_Q=n_q,
-        GROUP_SIZE=quant_group_size,
         NUM_GROUPS=num_groups,
         PAGE_SIZE=page_size,
         CAUSAL=use_causal,
@@ -695,8 +768,9 @@ def int8kv_flash_decode(
         num_warps=int(cfg["num_warps"]),
         num_stages=int(cfg["num_stages"]),
         scenario=cfg["scenario"],
+        **stage1_kwargs,
     )
-    _fwd_int8kv_decode_stage2[(batch, n_out_head)](
+    _fwd_int8kv_decode_stage2[(batch, n_out_head, merge_parts)](
         mid_o,
         mid_lse,
         cache_seqlens,
@@ -712,10 +786,12 @@ def int8kv_flash_decode(
         out.stride(2),
         out.stride(3),
         n_splits,
+        SEQLEN_STRIDE=seqlen_stride,
         N_Q=n_q,
-        BLOCK_D=block_d,
+        BLOCK_D=block_d // merge_parts,
         HEAD_DIM=head_dim,
         PAGE_SIZE=page_size,
+        UNROLL=unroll_merge,
         num_warps=1,
         num_stages=1,
         scenario="mla",
