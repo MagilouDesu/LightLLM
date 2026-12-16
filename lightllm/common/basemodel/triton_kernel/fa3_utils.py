@@ -2,6 +2,8 @@ import torch
 import triton
 import triton.language as tl
 
+from lightllm.utils.device_utils import is_maca
+
 
 _DYNAMIC_SPEC_FA3_FAST_PATH_MAX_BATCH_SIZE = 1024
 _DYNAMIC_SPEC_FA3_COMPACT_BLOCK_SIZE = 256
@@ -34,7 +36,7 @@ def page_table_copy_kernel(
     tl.store(page_table_ptr + output_pos, mem_index, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_pages"])
 def paged_page_table_copy_kernel(
     page_table_ptr,
     req_to_token_indexs_ptr,
@@ -47,6 +49,7 @@ def paged_page_table_copy_kernel(
     req_to_token_stride_1,
     PAGE_SIZE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
+    FLOOR_DIV: tl.constexpr = False,
 ):
     cur_batch = tl.program_id(axis=0)
     cur_block = tl.program_id(axis=1)
@@ -59,8 +62,12 @@ def paged_page_table_copy_kernel(
     input_pos = cur_req_idx * req_to_token_stride_0 + token_offs * req_to_token_stride_1
     output_pos = cur_batch * page_table_stride_0 + page_offs * page_table_stride_1
 
-    mem_index = tl.load(req_to_token_indexs_ptr + input_pos, mask=mask)
-    tl.store(page_table_ptr + output_pos, mem_index // PAGE_SIZE, mask=mask)
+    mem_index = tl.load(req_to_token_indexs_ptr + input_pos, mask=mask, other=0)
+    page_index = mem_index // PAGE_SIZE
+    if FLOOR_DIV:
+        # 负数槽位按 PyTorch 规则向下取整。
+        page_index -= (mem_index < 0) & (page_index * PAGE_SIZE != mem_index)
+    tl.store(page_table_ptr + output_pos, page_index, mask=mask)
 
 
 @torch.no_grad()
@@ -71,7 +78,10 @@ def paged_page_table_copy(
     page_size: int,
 ) -> None:
     num_pages = page_table.shape[1]
-    if page_table.device.type == "npu":
+    if page_table.numel() == 0:
+        return
+    use_maca = page_table.is_cuda and is_maca()
+    if page_table.device.type == "npu" or use_maca:
         block_size = 128
         grid = (page_table.shape[0], triton.cdiv(num_pages, block_size))
         paged_page_table_copy_kernel[grid](
@@ -86,6 +96,7 @@ def paged_page_table_copy(
             req_to_token_stride_1=req_to_token_indexs.stride(1),
             PAGE_SIZE=page_size,
             BLOCK_SIZE=block_size,
+            FLOOR_DIV=use_maca,
         )
         return
 
