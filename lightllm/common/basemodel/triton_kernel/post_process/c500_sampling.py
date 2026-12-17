@@ -20,6 +20,10 @@ def topk_decode_probs(probs: torch.Tensor, k: int):
     rows, vocab_size = probs.shape
     block = 128
     blocks_per_row = vocab_size // block
+    # 完整词表和 TP 分片使用相同的候选筛选规则，避免并列时选出不同 token。
+    if vocab_size % block or not 0 < k <= min(32, blocks_per_row) or not probs.is_contiguous():
+        return probs.topk(k, dim=1)
+
     maxima = probs.new_empty((rows, blocks_per_row))
     _block_maxima[(triton.cdiv(blocks_per_row, 16), rows)](probs, maxima, blocks_per_row, block, 16, num_warps=4)
 

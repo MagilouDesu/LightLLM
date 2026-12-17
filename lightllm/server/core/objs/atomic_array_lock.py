@@ -1,6 +1,5 @@
 import asyncio
 import atomics
-from multiprocessing import shared_memory
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.shm_utils import create_or_link_shm
 
@@ -21,6 +20,12 @@ class AtomicShmArrayLock:
     def get_lock_context(self, lock_index: int) -> "AtomicLockItem":
         assert lock_index < self.lock_num
         return AtomicLockItem(self, lock_index)
+
+    def close(self, *lock_items: "AtomicLockItem"):
+        # 先释放长期持有的视图，再关闭本进程的共享内存映射。
+        for item in lock_items:
+            item._buf.release()
+        self.shm.close()
 
 
 class AtomicLockItem:

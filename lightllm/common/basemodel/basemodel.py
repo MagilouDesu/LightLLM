@@ -404,8 +404,11 @@ class TpPartBaseModel:
         infer_state.b_seq_len = model_input.b_seq_len
         infer_state.b_mtp_index = model_input.b_mtp_index
         infer_state.decode_query_group_size = model_input.decode_query_group_size
+        infer_state.draft_tail_rows = model_input.draft_tail_rows
         infer_state.b_position_delta = model_input.b_position_delta
         if model_input.is_prefill:
+            infer_state.prefill_request_slices = model_input.prefill_request_slices
+            infer_state.prefill_q_lengths = model_input.prefill_q_lengths
             if model_input.b_ready_cache_len is not None:
                 infer_state.b_ready_cache_len = model_input.b_ready_cache_len
             else:
@@ -474,7 +477,9 @@ class TpPartBaseModel:
                 padded_batch_size, dtype=torch.int32, device=model_input.b_seq_len.device
             ) % padding_width
             padding_seq_len = padding_offsets + 1
-            new_model_input.total_token_num += int(padding_seq_len.sum().item())
+            # 完整组和尾组分别求和，避免回读 GPU。
+            groups, tail = divmod(padded_batch_size, padding_width)
+            new_model_input.total_token_num += (groups * padding_width * (padding_width + 1) + tail * (tail + 1)) // 2
         else:
             new_model_input.total_token_num += padded_batch_size * 2
         new_model_input.max_kv_seq_len = max(2, padding_width, model_input.max_kv_seq_len)
@@ -557,6 +562,12 @@ class TpPartBaseModel:
         new_model_input.b_seq_len = F.pad(new_model_input.b_seq_len, (0, 1), mode="constant", value=padded_token_num)
         new_model_input.b_ready_cache_len = F.pad(new_model_input.b_ready_cache_len, (0, 1), mode="constant", value=0)
         new_model_input.b_is_decode_req = F.pad(new_model_input.b_is_decode_req, (0, 1), mode="constant", value=False)
+        if model_input.prefill_q_lengths is not None:
+            new_model_input.prefill_q_lengths = model_input.prefill_q_lengths + (padded_token_num,)
+        if model_input.prefill_request_slices is not None:
+            new_model_input.prefill_request_slices = model_input.prefill_request_slices + (
+                (handle_token_num, new_handle_token_num, self.req_manager.HOLD_REQUEST_ID, 0),
+            )
         b_q_seq_len = new_model_input.b_seq_len - new_model_input.b_ready_cache_len
         new_model_input.b_prefill_start_loc = b_q_seq_len.cumsum(dim=0, dtype=torch.int32) - b_q_seq_len
         # 构建新的list, 使用 append 可能会让外面使用的数组引用发生变化，导致错误。
@@ -797,34 +808,40 @@ class TpPartBaseModel:
         dist_group_manager.clear_deepep_buffer()
         return model_output
 
+    def _decode_layers(self, input_embs, infer_state):
+        for i in range(self.layers_num):
+            layer = self.layers_infer[i]
+            input_embs: torch.Tensor = layer.token_forward(input_embs, infer_state, self.trans_layers_weight[i])
+            infer_state.hidden_collector.add(layer_index=i, hidden=input_embs)
+        return input_embs
+
     def _token_forward(self, infer_state: InferStateInfo):
-        hidden_collector = infer_state.hidden_collector
         input_ids = infer_state.input_ids
         cuda_input_ids = input_ids
         input_embs = self.pre_infer.token_forward(cuda_input_ids, infer_state, self.pre_post_weight)
         input_embs = self.pre_infer._tpsp_sp_split(input=input_embs, infer_state=infer_state)
 
-        for i in range(self.layers_num):
-            layer = self.layers_infer[i]
-            input_embs: torch.Tensor = layer.token_forward(input_embs, infer_state, self.trans_layers_weight[i])
-            hidden_collector.add(layer_index=i, hidden=input_embs)
+        input_embs = self._decode_layers(input_embs, infer_state)
 
         last_input_embs = self.post_infer._tpsp_allgather(input=input_embs, infer_state=infer_state)
-        predict_logits: torch.Tensor = self.post_infer.token_forward(
-            last_input_embs, infer_state=infer_state, layer_weight=self.pre_post_weight
-        )
+        model_output = self._decode_output(last_input_embs, infer_state)
 
-        hidden_collector.add_final_hidden(last_input_embs)
-        model_output = ModelOutput(
-            logits=predict_logits.contiguous(),
-            mtp_collector=infer_state.hidden_collector.finish_output(infer_state=infer_state),
-        )
-
-        # 在 cuda graph 模式下，输出需要转为 no ref tensor, 加强mem pool 的复用，降低显存的使用。
+        # 图输出解除引用，便于复用显存池。
         if infer_state.is_cuda_graph and self.platform_backend.name != "ascend":
             model_output.to_no_ref_tensor()
 
         return model_output
+
+    def _decode_output(self, last_input_embs: torch.Tensor, infer_state: InferStateInfo) -> ModelOutput:
+        predict_logits: torch.Tensor = self.post_infer.token_forward(
+            last_input_embs, infer_state=infer_state, layer_weight=self.pre_post_weight
+        )
+
+        infer_state.hidden_collector.add_final_hidden(last_input_embs)
+        return ModelOutput(
+            logits=predict_logits.contiguous(),
+            mtp_collector=infer_state.hidden_collector.finish_output(infer_state=infer_state),
+        )
 
     @torch.no_grad()
     def microbatch_overlap_prefill(self, model_input0: ModelInput, model_input1: ModelInput):

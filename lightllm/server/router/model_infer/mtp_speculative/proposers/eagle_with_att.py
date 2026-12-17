@@ -1,4 +1,5 @@
 import copy
+from functools import cached_property
 
 import torch
 
@@ -16,6 +17,12 @@ from lightllm.utils.envs_utils import get_env_start_args, get_page_size
 
 class EagleWithAttProposer(BaseSpecProposer):
     """使用 attention KV cache 的 EAGLE proposer。"""
+
+    @cached_property
+    def _async_tail_copy(self) -> bool:
+        # MetaX 仅在分页分配 KV 时需要回传尾行。
+        platform = get_env_start_args().hardware_platform
+        return platform == "corex" or (platform == "maca" and get_page_size() > 1)
 
     @staticmethod
     def _eager_verify_group_size(draft_model, batch_size, req_num):
@@ -60,7 +67,9 @@ class EagleWithAttProposer(BaseSpecProposer):
             b_next_token_ids=target_next_token_ids,
             mtp_draft_input_hiddens=target_model_output.mtp_collector.spec_hidden,
         )
-        self.backend.draft_models[0].forward(draft_input)
+        draft = self.backend.draft_models[0]
+        prefill = getattr(draft, "prefill_eagle_kv", draft.forward)
+        prefill(draft_input)
 
     def propose_next(
         self,
@@ -96,11 +105,8 @@ class EagleWithAttProposer(BaseSpecProposer):
 
         tail_seq_cpu = None
         tail_mem_ready = None
-        if (
-            draft_step > 1
-            and get_env_start_args().hardware_platform == "corex"
-            and target_model_input.b_seq_len.device.type != "cpu"
-        ):
+        # 同流回传尾行长度和槽位，只需等待第二次复制。
+        if draft_step > 1 and req_num > 0 and not target_model_input.b_seq_len.is_cpu and self._async_tail_copy:
             tail_seq_cpu = g_pin_mem_manager.async_copy_from_gpu_tensor(
                 key="eagle_tail_seq",
                 gpu_tensor=target_model_input.b_seq_len.index_select(0, accepted_tail_rows),
@@ -118,16 +124,21 @@ class EagleWithAttProposer(BaseSpecProposer):
         verify_draft_input.mtp_draft_input_hiddens = target_model_output.mtp_collector.spec_hidden
         verify_width = self._eager_verify_group_size(draft_model, verify_draft_input.batch_size, req_num)
         verify_draft_input.decode_query_group_size = verify_width
+        if verify_width > 1:
+            verify_draft_input.draft_tail_rows = accepted_tail_rows
         extend_output = draft_model.forward(verify_draft_input)
 
-        # 只在 req_num 行 logits 上进行 argmax，避免为未接受的 verify 行执行
-        # vocabulary reduction。第一列 proposal 来自每个请求的 accepted tail。
-        accepted_tail_output = ModelOutput(logits=extend_output.logits.index_select(0, accepted_tail_rows))
-        if self.enable_dynmaic_mtp:
-            draft_token_ids, draft_token_probs = self._gen_argmax_token_ids_and_prob(accepted_tail_output)
-            schedule_scores_by_step.append(draft_token_probs.float().unsqueeze(1))
+        # 每个请求只用最后接受的行生成草稿。
+        greedy_ids = extend_output.mtp_collector.draft_token_ids
+        if greedy_ids is not None:
+            draft_token_ids = greedy_ids.index_select(0, accepted_tail_rows)
         else:
-            draft_token_ids = self._gen_argmax_token_ids(accepted_tail_output)
+            accepted_tail_output = ModelOutput(logits=extend_output.logits.index_select(0, accepted_tail_rows))
+            if self.enable_dynmaic_mtp:
+                draft_token_ids, draft_token_probs = self._gen_argmax_token_ids_and_prob(accepted_tail_output)
+                schedule_scores_by_step.append(draft_token_probs.float().unsqueeze(1))
+            else:
+                draft_token_ids = self._gen_argmax_token_ids(accepted_tail_output)
 
         if draft_step == 1:
             return EagleSpecProposal(
@@ -202,7 +213,10 @@ class EagleWithAttProposer(BaseSpecProposer):
             draft_output = draft_model.forward(draft_input)
             draft_hidden = draft_output.mtp_collector.spec_hidden
 
-            if self.enable_dynmaic_mtp:
+            if draft_output.mtp_collector.draft_token_ids is not None:
+                # 下次图回放会覆盖输出缓冲区。
+                draft_token_ids = draft_output.mtp_collector.draft_token_ids.clone()
+            elif self.enable_dynmaic_mtp:
                 draft_token_ids, draft_token_probs = self._gen_argmax_token_ids_and_prob(draft_output)
                 schedule_scores_by_step.append(draft_token_probs.float().unsqueeze(1))
             else:

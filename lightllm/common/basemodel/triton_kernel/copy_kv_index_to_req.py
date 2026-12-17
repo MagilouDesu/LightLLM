@@ -3,8 +3,10 @@ import torch
 import triton
 import triton.language as tl
 
+from lightllm.utils.device_utils import is_maca
 
-@triton.jit
+
+@triton.jit(do_not_specialize=["memindex"])
 def _fwd_kernel_copy_kv_index_to_req(
     req_to_token_indexs, b_req_idx, b_seq_len, memindex, stride_req_to_token_b, stride_req_to_token_s
 ):
@@ -71,13 +73,12 @@ def _fwd_kernel_copy_kv_index_to_req_prefill(
     return
 
 
-def get_triton_config(max_q_seq_len: int) -> tuple[int, int]:
+def _prefill_block_size(max_q_seq_len: int) -> int:
+    if is_maca():
+        return 512
     if max_q_seq_len <= 512:
-        return 256, 2
-    elif max_q_seq_len <= 4096:
-        return 512, 4
-    else:
-        return 1024, 8
+        return 256
+    return 512 if max_q_seq_len <= 4096 else 1024
 
 
 @torch.no_grad()
@@ -91,9 +92,8 @@ def copy_kv_index_to_req_prefill(
     max_q_seq_len: int,
 ):
     batch_size = b_req_idx.shape[0]
-    BLOCK, num_warps = get_triton_config(max_q_seq_len)
-    grid = (triton.cdiv(max_q_seq_len, BLOCK), batch_size)
-    num_warps = 1
+    block = _prefill_block_size(max_q_seq_len)
+    grid = (triton.cdiv(max_q_seq_len, block), batch_size)
 
     _fwd_kernel_copy_kv_index_to_req_prefill[grid](
         req_to_token_indexs,
@@ -104,8 +104,8 @@ def copy_kv_index_to_req_prefill(
         memindex,
         req_to_token_indexs.stride(0),
         req_to_token_indexs.stride(1),
-        BLOCK=BLOCK,
-        num_warps=num_warps,
+        BLOCK=block,
+        num_warps=1,
         num_stages=1,
     )
     return

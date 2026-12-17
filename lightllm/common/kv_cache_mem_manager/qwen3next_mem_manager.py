@@ -8,6 +8,7 @@ from .operator import LinearAttMemOperator
 from .operator.linear_att import (
     CoreXLinearAttMemOperator,
     Int8KVLinearAttMemOperator,
+    MetaXInt8KVLinearAttMemOperator,
     NpuLinearAttMemOperator,
 )
 from .npu_mem_manager import NPUInt8KVMemoryManager, NPUInt8KVOperator
@@ -723,6 +724,8 @@ class Qwen3NextInt8KVMemoryManager(Qwen3NextMemManager):
         # Must be set before super().__init__: profile_size() reads get_cell_size().
         self._split_full_att_kv = torch.device(get_target_device()).type == "npu"
         self.scale_dtype = torch.float32 if self._split_full_att_kv else dtype
+        if is_maca():
+            self.operator_class = MetaXInt8KVLinearAttMemOperator
         super().__init__(
             size,
             dtype,

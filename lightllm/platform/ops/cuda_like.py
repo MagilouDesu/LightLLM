@@ -83,10 +83,14 @@ def ffn(
 ) -> torch.Tensor:
     input = input.view(-1, embed_dim)
     up_gate_out = layer_weight.gate_up_proj.mm(input)
+    return ffn_down(up_gate_out, layer_weight, alloc_func, input.dtype)
+
+
+def ffn_down(up_gate_out, layer_weight, alloc_func, dtype):
     ffn1_out = alloc_func(
-        (input.size(0), up_gate_out.size(1) // 2),
-        dtype=input.dtype,
-        device=input.device,
+        (up_gate_out.size(0), up_gate_out.size(1) // 2),
+        dtype=dtype,
+        device=up_gate_out.device,
     )
     silu_and_mul_fwd(up_gate_out, ffn1_out)
     return layer_weight.down_proj.mm(ffn1_out)

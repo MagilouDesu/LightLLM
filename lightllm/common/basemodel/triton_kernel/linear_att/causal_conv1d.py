@@ -1,6 +1,7 @@
 # Adapted from https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/attention/mamba/causal_conv1d.py
 # and Dao-AILab causal_conv1d_ref (MIT).
 
+from functools import lru_cache
 from typing import Optional
 
 import torch
@@ -9,61 +10,28 @@ import triton
 import triton.language as tl
 
 from lightllm.common.triton_utils.autotuner import autotune
+from lightllm.utils.device_utils import is_maca
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
 
-_HAS_MACA_CAUSAL_CONV1D = False
-_HAS_SGL_CAUSAL_CONV1D = False
-_maca_causal_conv1d_fn = None
-_maca_causal_conv1d_update = None
-_sgl_causal_conv1d_fwd = None
-_sgl_causal_conv1d_update = None
 
-
-def _is_maca_platform() -> bool:
+@lru_cache(maxsize=1)
+def _get_sgl_ops():
     try:
-        from lightllm.utils.envs_utils import get_env_start_args
-
-        return getattr(get_env_start_args(), "hardware_platform", "cuda") == "maca"
-    except Exception:
-        return "metax" in (getattr(torch, "__version__", "") or "").lower()
-
-
-if _is_maca_platform():
-    try:
-        from causal_conv1d import causal_conv1d_fn as _maca_causal_conv1d_fn
-        from causal_conv1d import causal_conv1d_update as _maca_causal_conv1d_update
-
-        _HAS_MACA_CAUSAL_CONV1D = True
-        logger.info("Using maca causal_conv1d CUDA kernels (causal_conv1d package).")
+        from sgl_kernel import causal_conv1d_fwd, causal_conv1d_update
     except ImportError:
-        _HAS_MACA_CAUSAL_CONV1D = False
+        logger.info("Using Triton/PyTorch causal_conv1d kernels.")
+        return None, None
 
-if not _HAS_MACA_CAUSAL_CONV1D:
-    try:
-        from sgl_kernel import causal_conv1d_fwd as _sgl_causal_conv1d_fwd
-        from sgl_kernel import causal_conv1d_update as _sgl_causal_conv1d_update
-
-        _HAS_SGL_CAUSAL_CONV1D = True
-        logger.info("Using sgl_kernel causal_conv1d CUDA kernels.")
-    except ImportError:
-        _HAS_SGL_CAUSAL_CONV1D = False
-        logger.info(
-            "causal_conv1d CUDA package is not installed; varlen prefill uses the Triton kernel."
-        )
+    logger.info("Using sgl_kernel causal_conv1d kernels.")
+    return causal_conv1d_fwd, causal_conv1d_update
 
 
 def _apply_activation(out: torch.Tensor, activation: Optional[str]) -> torch.Tensor:
     if activation in ["silu", "swish"]:
         return F.silu(out)
     return out
-
-
-def _to_channel_last(x: torch.Tensor) -> torch.Tensor:
-    if x.stride(-2) == 1:
-        return x
-    return x.transpose(-1, -2).contiguous().transpose(-1, -2)
 
 
 def _has_init_one(has_initial_state) -> bool:
@@ -89,7 +57,10 @@ def _host_has_init_list(has_initial_state, batch: int):
 
 
 def _conv_state_feat_last(conv_states: torch.Tensor, dim: int) -> bool:
-    return conv_states is not None and conv_states.shape[-1] == dim
+    # 方阵无法靠末维识别布局，按缓存分配规则区分。
+    return conv_states is not None and conv_states.shape[-1] == dim and (
+        conv_states.shape[-2] != dim or conv_states.device.type in ("mlu", "npu")
+    )
 
 
 def _load_conv_window(conv_states: torch.Tensor, idx: int, state_len: int, dim: int):
@@ -289,81 +260,6 @@ def _causal_conv1d_update_pytorch(
     return out
 
 
-def _maca_run_one_varlen_seq(
-    seq: torch.Tensor,
-    weight: torch.Tensor,
-    bias: Optional[torch.Tensor],
-    init_state: Optional[torch.Tensor],
-    activation: Optional[str],
-    need_final_state: bool,
-):
-    x_b = _to_channel_last(seq.unsqueeze(0))
-    if not need_final_state and init_state is None:
-        out = _maca_causal_conv1d_fn(x_b, weight, bias, activation=activation)
-        return out[0], None
-
-    state_len = weight.shape[1] - 1
-    if init_state is None:
-        init_cl = _to_channel_last(
-            torch.zeros(1, seq.shape[0], state_len, device=seq.device, dtype=seq.dtype)
-        )
-    else:
-        init_cl = _to_channel_last(init_state.unsqueeze(0).contiguous())
-    final = torch.empty_like(init_cl)
-    out, final_states = _maca_causal_conv1d_fn(
-        x_b,
-        weight,
-        bias,
-        initial_states=init_cl,
-        return_final_states=True,
-        final_states_out=final,
-        activation=activation,
-    )
-    return out[0], final_states[0]
-
-
-def _causal_conv1d_fn_maca(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    bias: Optional[torch.Tensor] = None,
-    query_start_loc: Optional[torch.Tensor] = None,
-    cache_indices: Optional[torch.Tensor] = None,
-    has_initial_state: Optional[torch.Tensor] = None,
-    conv_states: Optional[torch.Tensor] = None,
-    activation: Optional[str] = "silu",
-    pad_slot_id: int = -1,
-):
-    # maca kernel is (B, D, L). Packed varlen is split per sequence then run as B=1.
-    if query_start_loc is None:
-        return _causal_conv1d_fn_pytorch(
-            x,
-            weight,
-            bias=bias,
-            query_start_loc=None,
-            cache_indices=cache_indices,
-            has_initial_state=has_initial_state,
-            conv_states=conv_states,
-            activation=activation,
-            pad_slot_id=pad_slot_id,
-        )
-
-    need_state = conv_states is not None
-
-    def _run_one(seq: torch.Tensor, init):
-        return _maca_run_one_varlen_seq(seq, weight, bias, init, activation, need_state)
-
-    return _apply_packed_varlen(
-        x,
-        query_start_loc,
-        cache_indices,
-        has_initial_state,
-        conv_states,
-        pad_slot_id,
-        weight.shape[1] - 1,
-        _run_one,
-    )
-
-
 # Channel-contiguous varlen prefill. BLOCK_D matches 2 warps of 64 so each
 # thread owns one channel; loads stay unmasked because dim is a multiple of
 # BLOCK_D. A whole-sequence loop leaves too few CTAs on this GPU.
@@ -446,7 +342,7 @@ def _causal_conv1d_varlen_kernel(
             xv = tl.load(x_base + (start + pos) * stride_x_t).to(tl.float32)
             acc = bias + w0 * h0 + w1 * h1 + w2 * h2 + w3 * xv
             acc = acc * tl.sigmoid(acc)
-            tl.store(o_base + (start + pos) * stride_o_t, acc.to(tl.bfloat16))
+            tl.store(o_base + (start + pos) * stride_o_t, acc)
             h0 = h1
             h1 = h2
             h2 = xv
@@ -457,22 +353,21 @@ def _causal_conv1d_varlen_kernel(
                 xv = tl.load(x_base + (start + pos) * stride_x_t).to(tl.float32)
                 acc = bias + w0 * h0 + w1 * h1 + w2 * h2 + w3 * xv
                 acc = acc * tl.sigmoid(acc)
-                tl.store(o_base + (start + pos) * stride_o_t, acc.to(tl.bfloat16))
+                tl.store(o_base + (start + pos) * stride_o_t, acc)
                 h0 = h1
                 h1 = h2
                 h2 = xv
 
-    if seqlen > t0 and seqlen <= t0 + BLOCK_T:
+    # 首块先读历史再写回，避免末块提前覆盖历史。
+    if t0 == 0:
         st = state_ptr + slot * stride_st_slot + offs * stride_st_d
-        for col in tl.static_range(3):
-            src = seqlen - 3 + col
-            if src >= 0:
-                val = tl.load(x_base + (start + src) * stride_x_t)
-            elif has_init != 0:
-                val = tl.load(st + (src + 3) * stride_st_w)
-            else:
-                val = tl.zeros((BLOCK_D,), dtype=tl.bfloat16)
-            tl.store(st + col * stride_st_w, val)
+        if seqlen > BLOCK_T:
+            h0 = tl.load(x_base + (end - 3) * stride_x_t).to(tl.float32)
+            h1 = tl.load(x_base + (end - 2) * stride_x_t).to(tl.float32)
+            h2 = tl.load(x_base + (end - 1) * stride_x_t).to(tl.float32)
+        tl.store(st, h0)
+        tl.store(st + stride_st_w, h1)
+        tl.store(st + 2 * stride_st_w, h2)
 
 
 def _triton_varlen_supported(
@@ -487,8 +382,6 @@ def _triton_varlen_supported(
 ) -> bool:
     # Prefill passes int32 cu_seqlens, int32 slot ids, and a 1D bool has_init.
     # Conv bias is optional: this model does not register one.
-    if _HAS_MACA_CAUSAL_CONV1D or _HAS_SGL_CAUSAL_CONV1D:
-        return False
     if (
         query_start_loc is None
         or cache_indices is None
@@ -540,6 +433,7 @@ def _causal_conv1d_fn_triton(
     has_initial_state: Optional[torch.Tensor],
     conv_states: torch.Tensor,
     pad_slot_id: int,
+    max_q_seq_len: Optional[int] = None,
     run_config=None,
 ) -> torch.Tensor:
     dim = x.shape[0]
@@ -553,10 +447,13 @@ def _causal_conv1d_fn_triton(
 
     out = torch.empty_like(x)
 
-    if torch.cuda.is_current_stream_capturing() or nseq <= 1 or total < 8192:
-        time_tokens = total
-    else:
-        time_tokens = int((query_start_loc[1:] - query_start_loc[:-1]).max().item())
+    # 捕图后各请求长度可变，按总长度保留足够的时间块。
+    time_tokens = total
+    if nseq > 1 and not torch.cuda.is_current_stream_capturing():
+        if max_q_seq_len is not None:
+            time_tokens = max_q_seq_len
+        elif total >= 8192:
+            time_tokens = int((query_start_loc[1:] - query_start_loc[:-1]).max().item())
     grid = (
         nseq,
         triton.cdiv(max(time_tokens, 0), _TRITON_CONV_BLOCK_T),
@@ -597,6 +494,7 @@ def causal_conv1d_fn(
     conv_states: Optional[torch.Tensor] = None,
     activation: Optional[str] = "silu",
     pad_slot_id: int = -1,
+    max_q_seq_len: Optional[int] = None,
     **kwargs,
 ):
     """
@@ -618,6 +516,7 @@ def causal_conv1d_fn(
     conv_states: (...,dim,width - 1) itype
         updated inplace if provided
     activation: either None or "silu" or "swish"
+    max_q_seq_len: CPU 侧当前批次的最大查询长度，供变长卷积确定网格大小。
     pad_slot_id: int
             if cache_indices is passed, lets the kernel identify padded
             entries that will not be processed,
@@ -632,7 +531,39 @@ def causal_conv1d_fn(
         raise NotImplementedError("activation must be None, silu, or swish")
 
     bias = bias.contiguous() if bias is not None else None
-    if _triton_varlen_supported(
+    if is_maca():
+        from .causal_conv1d_metax import causal_conv1d_fn_metax as forward
+    else:
+        forward = _causal_conv1d_fn_default
+
+    return forward(
+        x,
+        weight,
+        bias,
+        query_start_loc,
+        cache_indices,
+        has_initial_state,
+        conv_states,
+        activation,
+        pad_slot_id,
+        max_q_seq_len=max_q_seq_len,
+    )
+
+
+def _causal_conv1d_fn_default(
+    x,
+    weight,
+    bias,
+    query_start_loc,
+    cache_indices,
+    has_initial_state,
+    conv_states,
+    activation,
+    pad_slot_id,
+    max_q_seq_len=None,
+):
+    fwd, _ = _get_sgl_ops()
+    if fwd is None and _triton_varlen_supported(
         x, weight, bias, query_start_loc, cache_indices, has_initial_state, conv_states, activation
     ):
         return _causal_conv1d_fn_triton(
@@ -644,26 +575,14 @@ def causal_conv1d_fn(
             has_initial_state,
             conv_states,
             pad_slot_id,
+            max_q_seq_len=max_q_seq_len,
         )
 
     if x.stride(-1) != 1:
         x = x.contiguous()
 
-    if _HAS_MACA_CAUSAL_CONV1D:
-        return _causal_conv1d_fn_maca(
-            x,
-            weight,
-            bias=bias,
-            query_start_loc=query_start_loc,
-            cache_indices=cache_indices,
-            has_initial_state=has_initial_state,
-            conv_states=conv_states,
-            activation=activation,
-            pad_slot_id=pad_slot_id,
-        )
-
-    if _HAS_SGL_CAUSAL_CONV1D:
-        _sgl_causal_conv1d_fwd(
+    if fwd is not None:
+        fwd(
             x,
             weight,
             bias,
@@ -724,23 +643,23 @@ def causal_conv1d_update(
     if activation not in [None, "silu", "swish"]:
         raise NotImplementedError(f"activation must be None, silu, or swish, actual: {activation}")
 
-    if _HAS_MACA_CAUSAL_CONV1D:
-        return _maca_causal_conv1d_update(
-            x,
-            conv_state,
-            weight,
-            bias=bias,
-            activation=activation,
-            cache_seqlens=cache_seqlens,
-            conv_state_indices=conv_state_indices,
-        )
+    if is_maca():
+        from .causal_conv1d_metax import _get_metax_ops
 
-    if _HAS_SGL_CAUSAL_CONV1D:
+        _, update = _get_metax_ops()
+        if update is not None:
+            return update(
+                x, conv_state, weight, bias=bias, activation=activation,
+                cache_seqlens=cache_seqlens, conv_state_indices=conv_state_indices,
+            )
+
+    _, update = _get_sgl_ops()
+    if update is not None:
         activation_val = activation in ["silu", "swish"]
         unsqueeze = x.dim() == 2
         if unsqueeze:
             x = x.unsqueeze(-1)
-        _sgl_causal_conv1d_update(
+        update(
             x,
             conv_state,
             weight,

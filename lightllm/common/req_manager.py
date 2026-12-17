@@ -335,9 +335,15 @@ class ReqSamplingParamsManager:
 
     def init_req_sampling_params(self, req: "InferReq"):
         shm_param = req.sampling_param.shm_param
-        self.req_to_next_token_ids[req.req_idx][0:1].fill_(req.get_last_gen_token())
+        last_token = req.get_last_gen_token()
+        row = self.req_to_next_token_ids[req.req_idx]
+        row[:1].fill_(last_token)
+        # 首轮尚无草稿，-1 不会与合法 token 匹配。
+        row[1:].fill_(-1)
         if self.req_to_next_token_ids_cpu is not None:
-            self.req_to_next_token_ids_cpu[req.req_idx][0:1].fill_(req.get_last_gen_token())
+            cpu_row = self.req_to_next_token_ids_cpu[req.req_idx]
+            cpu_row[0] = last_token
+            cpu_row[1:].fill_(-1)
         if self.req_to_next_token_scores is not None:
             self.req_to_next_token_scores[req.req_idx].fill_(0.0)
             self.req_to_next_token_scores[req.req_idx][0:1].fill_(1.0)
@@ -499,18 +505,7 @@ class ReqManagerForMamba(ReqManager):
         big_page_buffers: LinearAttCacheManager = self.mem_manager.linear_att_big_page_buffers
 
         conv_state, ssm_state = big_page_buffers.get_state_cache(buffer_idx=big_page_buffer_idx)
-        conv_dest = req.req_idx
-        ssm_dest = req.req_idx * (self.mtp_step + 1)
-        if conv_state.shape[-1] == self.linear_config.get_conv_dim():
-            committed = self.linear_config.conv_kernel_size - 1
-            self.req_to_conv_state.buffer[:, conv_dest, :committed, :] = conv_state
-        else:
-            conv_cache_width = conv_state.shape[-1]
-            self.req_to_conv_state.buffer[:, conv_dest, ..., :conv_cache_width] = conv_state
-        self.req_to_ssm_state.buffer[:, ssm_dest, ...] = ssm_state
-        if self.req_to_mtp_state_index is not None:
-            self.req_to_mtp_state_index[req.req_idx] = 0
-        return
+        self._restore_linear_att_state(req.req_idx, conv_state, ssm_state)
 
     def copy_small_page_buffer_to_linear_att_state(
         self, req: "InferReq", linear_att_small_page_buffers: LinearAttCacheManager
@@ -518,17 +513,12 @@ class ReqManagerForMamba(ReqManager):
         conv_state, ssm_state = linear_att_small_page_buffers.get_state_cache(
             buffer_idx=req.shared_kv_node.small_page_buffer_idx
         )
-        conv_dest = req.req_idx
-        ssm_dest = req.req_idx * (self.mtp_step + 1)
-        if conv_state.shape[-1] == self.linear_config.get_conv_dim():
-            committed = self.linear_config.conv_kernel_size - 1
-            self.req_to_conv_state.buffer[:, conv_dest, :committed, :] = conv_state
-        else:
-            conv_cache_width = conv_state.shape[-1]
-            # TODO 下面这个从 cpu cache 拷贝数据的 gpu的操作，是否是阻塞的操作。
-            # 同时，非连续对象的拷贝，可能存在效率问题。
-            self.req_to_conv_state.buffer[:, conv_dest, ..., :conv_cache_width] = conv_state
-        self.req_to_ssm_state.buffer[:, ssm_dest, ...] = ssm_state
+        self._restore_linear_att_state(req.req_idx, conv_state, ssm_state)
+
+    def _restore_linear_att_state(self, req_idx: int, conv_state: torch.Tensor, ssm_state: torch.Tensor):
+        # 按缓存原形状恢复已提交窗口，两种布局都保留 MTP 尾部。
+        rows, cols = conv_state.shape[-2:]
+        self.req_to_conv_state.buffer[:, req_idx, :rows, :cols] = conv_state
+        self.req_to_ssm_state.buffer[:, req_idx * (self.mtp_step + 1)] = ssm_state
         if self.req_to_mtp_state_index is not None:
-            self.req_to_mtp_state_index[req.req_idx] = 0
-        return
+            self.req_to_mtp_state_index[req_idx] = 0

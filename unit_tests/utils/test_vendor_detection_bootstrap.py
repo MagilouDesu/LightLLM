@@ -2,7 +2,6 @@
 import importlib.util
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -40,12 +39,4 @@ def test_nvidia_probe_does_not_construct_backend(monkeypatch, devices, available
     monkeypatch.setattr(devices, "get_backend", unconfigured_backend)
     assert devices.is_nvidia() is expected
     assert devices.is_nvidia() is expected  # cached queries retain the same contract
-
-
-@pytest.mark.parametrize(
-    "selected,vendor_label,expected", [("maca", None, True), ("cuda", "3.8", False), ("mlu", None, False)]
-)
-def test_maca_dispatch_uses_selected_platform(monkeypatch, devices, selected, vendor_label, expected):
-    monkeypatch.setattr(devices.torch.version, "maca", vendor_label, raising=False)
-    monkeypatch.setattr(devices, "get_backend", lambda: SimpleNamespace(name=selected))
-    assert devices.is_maca() is expected
+    assert devices.is_maca() is (maca is not None)

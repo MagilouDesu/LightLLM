@@ -85,7 +85,12 @@ class LinearAttCacheConfig:
             return ""
 
     def conv_state_feat_last(self) -> bool:
-        return self._hardware_platform() in ("ascend", "mlu")
+        platform = self._hardware_platform()
+        if platform != "maca":
+            return platform in ("ascend", "mlu")
+        mtp_step = get_env_start_args().mtp_step
+        # 缓存拷贝按较大的维度识别通道。
+        return mtp_step > 0 and self.get_conv_dim() > self.conv_kernel_size - 1 + mtp_step
 
     def get_full_att_kv_layer_index(self, layer_index: int) -> int:
         """Map a global target/draft layer index to the packed full-attention cache."""

@@ -276,6 +276,28 @@ class PyNcclCommunicator:
         )
         return out_tensor
 
+    def _collective(self, op, output: torch.Tensor, data: torch.Tensor, count: int) -> None:
+        assert not self.disabled
+        assert data.device == output.device == self.device and data.dtype == output.dtype
+        assert data.is_contiguous() and output.is_contiguous()
+        op(
+            buffer_type(data.data_ptr()),
+            buffer_type(output.data_ptr()),
+            count,
+            ncclDataTypeEnum.from_torch(data.dtype),
+            self.comm,
+            cudaStream_t(current_stream().cuda_stream),
+        )
+
+    def all_gather_into_tensor(self, output: torch.Tensor, data: torch.Tensor) -> None:
+        assert output.numel() == data.numel() * self.world_size
+        self._collective(self.nccl.ncclAllGather, output, data, data.numel())
+
+    def all_to_all_single(self, output: torch.Tensor, data: torch.Tensor) -> None:
+        """在当前 MCCL 流上交换等长的连续分块。"""
+        assert output.numel() == data.numel() and data.numel() % self.world_size == 0
+        self._collective(self.nccl.mcclAllToAll, output, data, data.numel() // self.world_size)
+
     def send(self, tensor: torch.Tensor, dst: int, stream=None):
         if self.disabled:
             return

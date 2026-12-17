@@ -19,7 +19,6 @@ def gated_rmsnorm_forward_kernel(
     stride_x_row,  # how much to increase the pointer when moving by 1 row
     stride_y_row,
     stride_z_row,
-    M,  # number of rows in X
     N,  # number of columns in X
     eps,  # epsilon to avoid division by zero
     BLOCK_N: tl.constexpr,
@@ -157,7 +156,6 @@ def gated_rmsnorm_forward(
         x.stride(0),
         out.stride(0),
         z.stride(0),
-        M,
         group_size,
         eps,
         BLOCK_N=BLOCK_N,

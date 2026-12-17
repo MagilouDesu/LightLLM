@@ -25,7 +25,7 @@ logger = init_logger(__name__)
 
 def use_maca_nccl_in_model_rank(args: StartArgs) -> bool:
     return (
-        getattr(args, "hardware_platform", None) == "maca"
+        args.hardware_platform == "maca"
         and getattr(args, "pd_trans_mode", None) == "nccl"
         and getattr(args, "run_mode", None) in ("prefill", "decode")
     )

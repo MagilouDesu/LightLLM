@@ -106,6 +106,11 @@ def is_musa():
 
 
 @lru_cache(maxsize=1)
+def is_maca() -> bool:
+    return hasattr(torch.version, "maca") and torch.version.maca is not None
+
+
+@lru_cache(maxsize=1)
 def is_nvidia():
     # Kernel imports can query the vendor before a platform backend is selected.
     ans = (
@@ -113,7 +118,7 @@ def is_nvidia():
         and getattr(torch.version, "cuda", None) is not None
         and getattr(torch.version, "hip", None) is None
         and not is_musa()
-        and getattr(torch.version, "maca", None) is None
+        and not is_maca()
     )
     logger.info(f"device is_nvidia : {ans}")
     return ans
@@ -388,8 +393,3 @@ def get_target_device(device_id: Optional[int] = None) -> torch.device:
 @lru_cache(maxsize=1)
 def is_corex() -> bool:
     return get_backend().name == "corex"
-
-
-@lru_cache(maxsize=1)
-def is_maca() -> bool:
-    return get_backend().name == "maca"

@@ -35,11 +35,15 @@ class InferStateInfo:
         self.total_token_num: int = None
         self.b_req_idx: torch.Tensor = None
         self.b_ready_cache_len: torch.Tensor = None  # only for prefill prompt cache used.
+        # 复用路由切片，避免预填充时从 GPU 回读。
+        self.prefill_request_slices: Optional[tuple[tuple[int, int, int, int], ...]] = None
 
         self.b_shared_seq_len: torch.Tensor = None  # raw decode radix-cache shared lengths.
         self.b_shared_radix_node_id: torch.Tensor = None  # raw decode radix-node ids.
 
         self.decode_query_group_size: int = 1
+        # 草稿模型只对各请求最后接受的行计算 LM Head。
+        self.draft_tail_rows: torch.Tensor = None
         self.b_mtp_index: torch.Tensor = None
         # MRoPE position offset propagated from ModelInput.
         self.b_position_delta: torch.Tensor = None
@@ -78,6 +82,7 @@ class InferStateInfo:
         # inferstate 基类上添加下面的标记变量，用于扩展。
         # b 开头的tensor变量其shape为[batch_size,]
         # b1 开头的tensor变量其shape为[batch_size + 1,]
+        self.prefill_q_lengths: Optional[tuple[int, ...]] = None
         self.b_q_seq_len: torch.Tensor = None
         self.b1_cu_q_seq_len: torch.Tensor = None
         self.b1_cu_q_seq_len_cpu: torch.Tensor = None

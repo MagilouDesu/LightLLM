@@ -18,6 +18,16 @@ from lightllm.utils.log_utils import init_logger
 from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
 from lightllm.common.kv_cache_mem_manager import Qwen3NextMemManager
 from lightllm.common.basemodel.attention.base_att import AttControl
+from lightllm.common.basemodel.triton_kernel.quantization.c500_int8_quant import (
+    can_fuse_gated_rmsnorm,
+    quantize_decode_rows,
+    quantize_gated_rmsnorm,
+)
+from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import _load_flashinfer_rmsnorm
+from lightllm.common.basemodel.triton_kernel.quantization.maca_norm_quant import (
+    quantize_rmsnorm,
+    supports_rmsnorm_quant_width,
+)
 from typing import Tuple
 from lightllm.models.qwen3next.triton_kernel.shared_expert_gate import sigmoid_mul_
 from lightllm.distributed import all_reduce
@@ -30,6 +40,9 @@ logger = init_logger(__name__)
 
 
 class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
+    _enable_maca_norm_fusion = False
+    _enable_maca_gated_norm_fusion = False
+
     def __init__(self, layer_num, network_config):
         self.partial_rotary_factor = network_config.get("partial_rotary_factor", 1.0)
         self.n_routed_experts = network_config.get("num_experts", 0)
@@ -193,12 +206,29 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
         infer_state: Qwen3NextInferStateInfo,
         layer_weight: Qwen3NextTransformerLayerWeight,
     ) -> torch.Tensor:
-        """Output projection with gating (in-place multiply to save one allocation)."""
+        """门控后进行输出投影，MetaX W8A8 可融合门控和量化。"""
         if infer_state.need_dp_prefill_balance:
             input = infer_state._all_to_all_balance_get(data=input)
         input = input.view(-1, self.tp_o_head_num_ * self.head_dim_)
-        sigmoid_mul_(input, infer_state.gate_logics_value)
+        gate = infer_state.gate_logics_value
         infer_state.gate_logics_value = None
+        assert input.shape == gate.shape, f"Attention output {input.shape} and gate {gate.shape} must match"
+
+        projection = layer_weight.o_proj
+        if (
+            isinstance(projection.quant_method, w8a8MacaQuantizationMethod)
+            and input.dtype == gate.dtype
+            and input.is_contiguous()
+            and gate.stride(1) == 1
+        ):
+            q, scales = quantize_decode_rows(input, gate)
+            output = projection.quant_method.apply_quantized(
+                q, scales, projection.mm_param, input.dtype, bias=projection.bias
+            )
+            return self._tpsp_reduce(input=output, infer_state=infer_state)
+
+        sigmoid_mul_(input, gate)
+        del gate
 
         if input.device.type == "npu" and is_plain_mm_weight(
             layer_weight.o_proj
@@ -308,6 +338,93 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
             all_reduce(gdn_out, op=dist.ReduceOp.SUM, group=infer_state.dist_group, async_op=False)
         return gdn_out
 
+    @staticmethod
+    def _norm_int8_projection(hidden, norm, eps, projection, delta=None):
+        q, scales = quantize_rmsnorm(hidden, norm.weight, eps, delta)
+        return projection.quant_method.apply_quantized(
+            q, scales, projection.mm_param, hidden.dtype, bias=projection.bias
+        )
+
+    def _supports_maca_norm_fusion(self, layer_weight):
+        return (
+            not self.is_moe
+            and supports_rmsnorm_quant_width(self.embed_dim_)
+            and (self.tp_world_size_ == 1 or not get_env_start_args().enable_tpsp_mix_mode)
+            and isinstance(layer_weight.gate_up_proj.quant_method, w8a8MacaQuantizationMethod)
+        )
+
+    def _supports_maca_gated_norm_fusion(self, layer_weight):
+        # 每卡 12 或 24 个 V 头时已验证量化结果一致。
+        return (
+            self.is_linear_attention_layer
+            and isinstance(layer_weight.linear_out_proj.quant_method, w8a8MacaQuantizationMethod)
+            and layer_weight.linear_v_head_dim == 128
+            and layer_weight.linear_num_v_heads // self.tp_world_size_ in (12, 24)
+        )
+
+    @staticmethod
+    def _can_fuse_maca_norm_input(x):
+        # FlashInfer 运行失败后可能被禁用，不能缓存其可用性。
+        return x.dtype == torch.bfloat16 and x.is_contiguous() and _load_flashinfer_rmsnorm() is not None
+
+    def _can_fuse_maca_norm(self, input_embdings):
+        return self._enable_maca_norm_fusion and self._can_fuse_maca_norm_input(input_embdings)
+
+    def context_forward(self, input_embdings, infer_state, layer_weight):
+        if infer_state.is_cuda_graph or not self._can_fuse_maca_norm(input_embdings):
+            return super().context_forward(input_embdings, infer_state, layer_weight)
+
+        # 保留预填充注意力布局，融合残差、FFN 归一化和行量化，省去 BF16 中间读写。
+        hidden = input_embdings.view(-1, self.embed_dim_)
+        normalized = self._att_norm(hidden, infer_state, layer_weight)
+        delta = self.context_attention_forward(normalized, infer_state, layer_weight)
+        del normalized
+        down = self._maca_ffn_delta(hidden, delta, infer_state, layer_weight)
+        input_embdings.add_(down.view_as(input_embdings))
+        return input_embdings
+
+    def token_forward(self, input_embdings, infer_state, layer_weight):
+        if not self._can_fuse_maca_norm(input_embdings):
+            return super().token_forward(input_embdings, infer_state, layer_weight)
+
+        down = self._maca_decode_delta(input_embdings, infer_state, layer_weight, [])
+        input_embdings.add_(down.view_as(input_embdings))
+        return input_embdings
+
+    def _maca_decode_attention(self, hidden, infer_state, layer_weight, pending):
+        if self.is_linear_attention_layer and isinstance(
+            layer_weight.linear_in_proj.quant_method, w8a8MacaQuantizationMethod
+        ):
+            mixed = self._norm_int8_projection(
+                hidden,
+                layer_weight.att_norm_weight_,
+                self.eps_,
+                layer_weight.linear_in_proj,
+                pending.pop() if pending else None,
+            )
+            return self._linear_decode(mixed, infer_state, layer_weight)
+
+        if pending:
+            hidden.add_(pending.pop().view_as(hidden))
+        normalized = self._att_norm(hidden, infer_state, layer_weight)
+        return self.token_attention_forward(normalized, infer_state, layer_weight)
+
+    def _maca_decode_delta(self, input_embdings, infer_state, layer_weight, pending):
+        hidden = input_embdings.view(-1, self.embed_dim_)
+        return self._maca_ffn_delta(
+            hidden, self._maca_decode_attention(hidden, infer_state, layer_weight, pending), infer_state, layer_weight
+        )
+
+    def _maca_ffn_delta(self, hidden, delta, infer_state, layer_weight):
+        from lightllm.platform.ops.cuda_like import ffn_down
+
+        gate_up = self._norm_int8_projection(
+            hidden, layer_weight.ffn_norm_weight_, self.eps_, layer_weight.gate_up_proj, delta.contiguous()
+        )
+        del delta
+        down = ffn_down(gate_up, layer_weight, self.alloc_tensor, hidden.dtype)
+        return self._tpsp_reduce(input=down, infer_state=infer_state)
+
     def token_attention_forward(
         self,
         input_embdings,
@@ -319,6 +436,9 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
 
         assert isinstance(infer_state.mem_manager, Qwen3NextMemManager)
         mixed_qkvzba = self._linear_in_proj(input_embdings, layer_weight)
+        return self._linear_decode(mixed_qkvzba, infer_state, layer_weight)
+
+    def _linear_decode(self, mixed_qkvzba, infer_state, layer_weight):
         core_attn_out, z = infer_state.decode_att_state1.decode_att(
             q=None,
             k=None,
@@ -356,18 +476,16 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
         num_tokens = z.shape[0]
         core_attn_out = core_attn_out.view(-1, core_attn_out.shape[-1])
         projection = layer_weight.linear_out_proj
-        # 仅在 128 个 token 时启用融合量化。实测在更长输入上，融合后的 BF16 投影输出与原路径有差异。
+        norm = layer_weight.linear_norm
         if (
-            self.platform_backend == "maca"
-            and z.shape[0] == 128
-            and isinstance(projection.quant_method, w8a8MacaQuantizationMethod)
+            self._enable_maca_gated_norm_fusion
+            and z.dtype == torch.bfloat16
+            and can_fuse_gated_rmsnorm(core_attn_out, z, norm.weight)
         ):
-            from lightllm.common.basemodel.triton_kernel.quantization.c500_int8_quant import quantize_gated_rmsnorm
-
-            q, scales = quantize_gated_rmsnorm(core_attn_out, z, layer_weight.linear_norm.weight, self.eps_)
-            return projection.quant_method.apply_quantized(q, scales, projection.mm_param, z.dtype, bias=projection.bias)
+            q, scales = quantize_gated_rmsnorm(core_attn_out, z, norm.weight, self.eps_)
+            return projection.quant_method.apply_quantized(
+                q, scales, projection.mm_param, z.dtype, bias=projection.bias
+            )
         z = z.contiguous().view(-1, z.shape[-1])
-        norm_out = layer_weight.linear_norm(core_attn_out, z, self.eps_)
-        core_attn_out = norm_out.view(num_tokens, -1)
-        output = projection.mm(core_attn_out)
-        return output
+        norm_out = norm(core_attn_out, z, self.eps_)
+        return projection.mm(norm_out.view(num_tokens, -1))

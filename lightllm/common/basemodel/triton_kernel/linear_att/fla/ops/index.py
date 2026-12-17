@@ -7,6 +7,8 @@
 # the following copyright notice:
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 # ruff: noqa: E501
+from dataclasses import dataclass
+
 import torch
 
 import triton
@@ -17,6 +19,17 @@ from .utils import tensor_cache
 @tensor_cache
 def prepare_lens(cu_seqlens: torch.LongTensor) -> torch.LongTensor:
     return cu_seqlens[1:] - cu_seqlens[:-1]
+
+
+@dataclass
+class _ChunkLayout:
+    lengths: tuple[int, ...] | None = None
+
+
+@tensor_cache
+def chunk_layout(cu_seqlens: torch.LongTensor) -> _ChunkLayout:
+    # 与分块索引共用同一批次的累积长度张量作为缓存键。
+    return _ChunkLayout()
 
 
 @tensor_cache
@@ -33,7 +46,11 @@ def prepare_chunk_indices(cu_seqlens: torch.LongTensor, chunk_size: int) -> torc
     offsets[0] = 0
     torch.cumsum(n_chunks, dim=0, out=offsets[1:])
 
-    total = int(offsets[-1].item())
+    lengths = chunk_layout(cu_seqlens).lengths
+    if lengths is None:
+        total = int(offsets[-1].item())
+    else:
+        total = sum((n + chunk_size - 1) // chunk_size for n in lengths)
     if total == 0:
         return cu_seqlens.new_empty((0, 2))
 

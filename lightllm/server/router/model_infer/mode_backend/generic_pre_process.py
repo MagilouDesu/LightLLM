@@ -1,24 +1,25 @@
+from itertools import accumulate
+from typing import List, Tuple
+
 import torch
 import numpy as np
-from typing import List, Tuple
+
 from lightllm.server.router.model_infer.infer_batch import InferReq, g_infer_context
 from lightllm.common.basemodel.batch_objs import ModelInput
 
 INT64_MAX = torch.iinfo(torch.int64).max
 
 
-def _stash_maca_pd_mem_indexes(run_reqs, b_q_seq_len, mem_indexes) -> None:
+def _stash_maca_pd_mem_indexes(run_reqs, q_lens: List[int], mem_indexes) -> None:
     # 分配时下标就在 CPU 上。PD 组传输任务再从 GPU 表里 .cpu()，每个请求一次同步。
-    try:
-        from lightllm.utils.device_utils import is_maca
-
-        if not is_maca():
-            return
-    except Exception:
+    if (
+        not run_reqs
+        or g_infer_context.args.run_mode != "prefill"
+        or g_infer_context.platform_backend.name != "maca"
+    ):
         return
-    if mem_indexes is None or mem_indexes.numel() == 0 or not run_reqs:
+    if mem_indexes is None or mem_indexes.numel() == 0:
         return
-    q_lens = [int(x) for x in b_q_seq_len.tolist()]
     if sum(q_lens) != int(mem_indexes.numel()):
         return
     flat = mem_indexes.tolist()
@@ -26,11 +27,12 @@ def _stash_maca_pd_mem_indexes(run_reqs, b_q_seq_len, mem_indexes) -> None:
     for req, q_len in zip(run_reqs, q_lens):
         chunk = flat[offset : offset + q_len]
         offset += q_len
-        if getattr(req, "_maca_pd_mem_indexes", None) is None:
+        cached = getattr(req, "_maca_pd_mem_indexes", None)
+        if cached is None or req.cur_kv_len != req._maca_pd_mem_base + len(cached):
             req._maca_pd_mem_base = req.cur_kv_len
             req._maca_pd_mem_indexes = chunk
         else:
-            req._maca_pd_mem_indexes.extend(chunk)
+            cached.extend(chunk)
 
 
 def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> Tuple[ModelInput, List[InferReq]]:
@@ -41,7 +43,6 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
     b_req_idx = []
     b_seq_len = []
     b_q_seq_len = []
-    b_last_mem_index = []
     batch_multimodal_params = []
     b_ready_cache_len = []
     b_mtp_index = []
@@ -52,7 +53,6 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
         token_lookback.extend(req.take_token_lookback())
         run_reqs.append(req)
         batch_multimodal_params.append(req.multimodal_params)
-        b_last_mem_index.append(req.last_kv_mem_index)
         b_req_idx.append(req.req_idx)
 
         if is_chuncked_mode:
@@ -84,6 +84,12 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
     max_kv_seq_len = max(b_seq_len, default=0)
     max_cache_len = max(b_ready_cache_len, default=0)
     max_q_seq_len = max(b_q_seq_len, default=0)
+    # 模型和前缀收集共用查询偏移。
+    q_offsets = list(accumulate(b_q_seq_len, initial=0))
+    q_starts = q_offsets[:-1]
+    prefill_request_slices = None
+    if max_cache_len > 0 and g_infer_context.needs_prefill_request_slices:
+        prefill_request_slices = tuple(zip(q_starts, q_offsets[1:], b_req_idx, b_ready_cache_len))
 
     input_ids = np.concatenate(input_ids, dtype=np.int64) if input_ids else np.empty((0,), dtype=np.int64)
     input_ids = torch.tensor(input_ids, dtype=torch.int64, device="cpu")
@@ -91,10 +97,8 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
     b_seq_len = torch.tensor(b_seq_len, dtype=torch.int32, device="cpu")
     b_is_decode_req = torch.tensor(b_is_decode_req, dtype=torch.bool, device="cpu")
     b_mtp_index = torch.tensor(b_mtp_index, dtype=torch.int32, device="cpu")
-    b_last_mem_index = torch.tensor(b_last_mem_index, dtype=torch.int32, device="cpu")
     b_ready_cache_len = torch.tensor(b_ready_cache_len, dtype=torch.int32, device="cpu")
-    b_q_seq_len = torch.tensor(b_q_seq_len, dtype=torch.int32, device="cpu")
-    b_prefill_start_loc = b_q_seq_len.cumsum(dim=0, dtype=torch.int32) - b_q_seq_len
+    b_prefill_start_loc = torch.tensor(q_starts, dtype=torch.int32, device="cpu")
 
     # dynamic prompt cache 准备 token
     if g_infer_context.radix_cache is not None:
@@ -128,6 +132,12 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
         is_prefill=True,
         b_prefill_has_output_cpu=b_prefill_has_output,
         multimodal_params=batch_multimodal_params,
+        prefill_request_slices=prefill_request_slices,
+        prefill_q_lengths=(
+            tuple(b_q_seq_len)
+            if g_infer_context.is_linear_att_mixed_model and g_infer_context.platform_backend.name == "maca"
+            else None
+        ),
     )
 
     return model_input, run_reqs

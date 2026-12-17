@@ -23,7 +23,7 @@ class AscendBackend(Backend):
         super().__init__(AscendRuntime(), AscendGraphBackend())
 
 
-@register_platform("maca", ops_fallback=("cuda_like",), sampling_fallback=("cuda_like",))
+@register_platform("maca", ops_fallback=("cuda_like",), sampling_fallback=("maca", "cuda_like"))
 class MacaBackend(Backend):
     def __init__(self) -> None:
         super().__init__(MacaRuntime(), CudaGraphBackend())

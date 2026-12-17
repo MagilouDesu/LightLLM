@@ -1,5 +1,9 @@
 import os
 import json
+
+import torch
+
+from lightllm.common.basemodel.hidden_collector import HiddenCollector
 from lightllm.models.registry import ModelRegistry
 from lightllm.models.qwen3next.model import Qwen3NextTpPartModel
 from lightllm.models.qwen3_5.layer_weights.transformer_layer_weight import (
@@ -58,6 +62,77 @@ class Qwen3_5TpPartModel(Qwen3NextTpPartModel):
     transformer_layer_infer_class = Qwen35TransformerLayerInfer
 
     infer_state_class = Qwen35InferStateInfo
+    local_logits_rows = ()
+
+    def _init_some_value(self):
+        super()._init_some_value()
+        self._enable_cross_layer_fusion = (
+            self.layers_num > 1
+            and self.transformer_layer_infer_class is Qwen35TransformerLayerInfer
+            and all(layer._enable_maca_norm_fusion for layer in self.layers_infer)
+        )
+
+    def _init_custom(self):
+        super()._init_custom()
+        args = self.args
+        tp = self.tp_world_size_
+        if (
+            type(self) is Qwen3_5TpPartModel
+            and self.platform_backend.name == "maca"
+            and tp > 1
+            and args.mtp_mode == "eagle_with_att"
+            and not args.mtp_dynamic_verify
+            and not args.enable_rl
+            and args.sampling_backend == "maca_triton"
+        ):
+            # 词表和验证行需均分，候选 ID 用 FP32 无损传输。
+            vocab = self.pre_post_weight.lm_head_weight_.vocab_size
+            if vocab <= 2**24 and vocab % tp == 0:
+                self.local_logits_rows = tuple(rows for rows in (128, 256) if rows % tp == 0)
+
+    def _decode_output(self, last_input_embs, infer_state):
+        # 捕图时按补齐后的行数选择输出布局。
+        if last_input_embs.shape[0] not in self.local_logits_rows or last_input_embs.dtype != torch.bfloat16:
+            return super()._decode_output(last_input_embs, infer_state)
+
+        comm = infer_state.dist_group.pynccl_reduce
+        if comm is None or not comm.nccl.has_mccl_all_to_all:
+            return super()._decode_output(last_input_embs, infer_state)
+
+        from lightllm.common.basemodel.maca_vocab import MacaVocabOutput
+
+        hidden = self.post_infer._norm(last_input_embs, infer_state, self.pre_post_weight)
+        local = self.pre_post_weight.lm_head_weight_(input=hidden.t(), alloc_func=self.post_infer.alloc_tensor)
+        infer_state.hidden_collector.add_final_hidden(last_input_embs)
+        collector = infer_state.hidden_collector.finish_output(infer_state=infer_state)
+        return MacaVocabOutput(logits=local.t(), mtp_collector=collector, comm=comm)
+
+    def _decode(self, model_input):
+        output = super()._decode(model_input)
+        if not self.local_logits_rows or model_input.return_local_logits:
+            return output
+        from lightllm.common.basemodel.maca_vocab import MacaVocabOutput
+
+        if isinstance(output, MacaVocabOutput):
+            return output.gather()
+        return output
+
+    def _decode_layers(self, input_embs, infer_state):
+        # 收集中间层时，每层都要先完成残差相加。
+        if (
+            not self._enable_cross_layer_fusion
+            or getattr(type(infer_state.hidden_collector), "add", None) is not HiddenCollector.add
+            or not Qwen35TransformerLayerInfer._can_fuse_maca_norm_input(input_embs)
+        ):
+            return super()._decode_layers(input_embs, infer_state)
+
+        # FFN 残差留到下一层归一化时合并，末层直接加回。
+        pending = []
+        for i in range(self.layers_num):
+            layer = self.layers_infer[i]
+            pending.append(layer._maca_decode_delta(input_embs, infer_state, self.trans_layers_weight[i], pending))
+        input_embs.add_(pending.pop().view_as(input_embs))
+        return input_embs
 
     def _init_config(self):
         config_path = os.path.join(self.weight_dir_, "config.json")

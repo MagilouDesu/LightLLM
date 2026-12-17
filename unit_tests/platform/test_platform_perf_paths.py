@@ -53,6 +53,60 @@ def test_greedy_logprobs_and_masks(monkeypatch):
     assert not post._plain_greedy([req])
 
 
+def test_maca_runtime_preserves_native_sampling(monkeypatch):
+    from lightllm.platform.base import registry
+    from lightllm.platform.base.sampling.registry import sampling_registry
+    from lightllm.platform.runtime.maca import MacaRuntime
+    from lightllm.platform.sampling import maca
+
+    spec = registry.get_platform_spec("maca")
+    monkeypatch.setattr(registry, "build_ops", lambda name: None)
+    monkeypatch.setattr(registry, "build_sampling", lambda name: None)
+    assert isinstance(spec.backend_cls().runtime, MacaRuntime)
+    sampler = sampling_registry.resolve(
+        "top_p_top_k_sample", sampling_backend="maca_triton", fallback_chain=spec.sampling_fallback
+    )
+    assert sampler is maca.top_p_top_k_sample
+    assert "cuda_like" in spec.sampling_fallback
+
+
+def test_maca_eagle_topk_preserves_mask_with_fast_greedy_enabled(monkeypatch):
+    from unittest.mock import Mock
+
+    req = request(top_k=2)
+    req.maca_topk, req.cur_output_len, req.generator = (2, 0.9), 0, None
+    args = SimpleNamespace(
+        sampling_backend="maca_triton", mtp_mode="eagle_with_att", mtp_step=3, mtp_dynamic_verify=False
+    )
+    sampler = Mock()
+    backend = SimpleNamespace(runtime=SimpleNamespace(fast_greedy=True), sampling=sampler)
+    monkeypatch.setattr(post, "g_infer_context", SimpleNamespace(args=args, platform_backend=backend))
+    monkeypatch.setattr(post, "is_maca", lambda: True)
+    logits = torch.zeros(256, 3)
+    post.sample(logits, [req] * 256, post_penalty_mask_func=lambda x: x[:, 0].fill_(-torch.inf))
+    kwargs = sampler.top_p_top_k_sample.call_args.kwargs
+    assert kwargs["max_top_k"] == 2
+    assert torch.all(kwargs["probs"][:, 0] == 0)
+    req.generator = torch.Generator()
+    assert post._maca_uniform_topk([req] * 256, 3) is None
+
+
+@pytest.mark.parametrize("name,warps", [("mlu", 1), ("maca", 4), ("cuda", 8)])
+def test_paged_prefill_warps(monkeypatch, name, warps):
+    from unittest.mock import MagicMock
+    from lightllm.common.basemodel.triton_kernel.att.prefill_att import context_flashattention_nopad as prefill
+
+    kernel = MagicMock()
+    monkeypatch.setattr(prefill, "_fwd_kernel", kernel)
+    monkeypatch.setattr(prefill, "get_backend", lambda: SimpleNamespace(name=name))
+    monkeypatch.setattr(prefill, "is_maca", lambda: name == "maca")
+    monkeypatch.setattr(prefill, "is_tesla", lambda: False)
+    q = torch.empty(1, 1, 128)
+    idx = torch.zeros(1, dtype=torch.int32)
+    prefill.context_attention_fwd(q, q, q, q, idx, idx, idx + 1, idx, 1, idx.view(1, 1))
+    assert kernel.__getitem__.return_value.call_args.kwargs["num_warps"] == warps
+
+
 @pytest.mark.parametrize(
     "hint,confirmed,expected", [(False, True, []), (True, False, ["lock"]), (True, True, ["lock", "read"])]
 )
