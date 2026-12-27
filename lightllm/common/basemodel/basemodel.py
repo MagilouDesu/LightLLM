@@ -395,6 +395,10 @@ class TpPartBaseModel:
         else:
             return self._decode(model_input)
 
+    def prefill_draft_kv(self, model_input: ModelInput) -> None:
+        """为 EAGLE 草稿模型预填充 KV 缓存，调用方无需使用本次前向的输出。"""
+        self.forward(model_input)
+
     def _create_inferstate(self, model_input: ModelInput, microbatch_index: int = 0):
         infer_state = self.infer_state_class()
         infer_state.hidden_collector = self.hidden_collector_prototype.new_instance()

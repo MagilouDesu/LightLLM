@@ -35,7 +35,9 @@ from lightllm.utils.cpu_cache_host_register import get_host_register_worker
 logger = init_logger(__name__)
 
 
-def compute_token_list_hash(tokens: List[int], cpu_cache_token_page_size: int) -> List[int]:
+def compute_token_list_hash(
+    tokens: List[int], cpu_cache_token_page_size: int, *, include_next_token: bool = False
+) -> List[int]:
     if len(tokens) == 0:
         return []
 
@@ -47,10 +49,11 @@ def compute_token_list_hash(tokens: List[int], cpu_cache_token_page_size: int) -
     # cpu cache, 导致prefill 过程无法有输入来导出下一个输出。
     calcu_num = (len(tokens) - 1) // cpu_cache_token_page_size
 
+    start_index = 0
     for i in range(calcu_num):
-        start_index = i * cpu_cache_token_page_size
-        end_index = (i + 1) * cpu_cache_token_page_size
+        end_index = (i + 1) * cpu_cache_token_page_size + include_next_token
         chunk = tokens[start_index:end_index]
+        start_index = end_index
         chunk_np = np.array(chunk, dtype=np.uint64)
         hsum.update(chunk_np.tobytes())
         hash_value = hsum.intdigest()

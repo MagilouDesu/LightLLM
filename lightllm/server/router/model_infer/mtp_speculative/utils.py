@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, List, Tuple
 import torch
 
 from lightllm.common.basemodel.triton_kernel.mtp_utils import (
-    linear_att_mtp_state_index_update,
     mtp_scatter_next_token_ids,
     mtp_verify,
 )
@@ -115,22 +114,15 @@ def verify_mtp_tokens(
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Verify target tokens and update recurrent MTP state when required."""
 
-    accept_lengths, accepted_index = mtp_verify(
-        req_to_next_token_ids=backend.model.req_manager.req_sampling_params_manager.req_to_next_token_ids,
+    manager = backend.model.req_manager
+    return mtp_verify(
+        req_to_next_token_ids=manager.req_sampling_params_manager.req_to_next_token_ids,
         b_req_mtp_start_loc=b_req_mtp_start_loc,
         new_next_token_ids=next_token_ids,
         b_req_idx=b_req_idx,
+        b_mtp_index=b_mtp_index,
+        req_to_mtp_state_index=manager.req_to_mtp_state_index if backend.is_linear_att_mixed_model else None,
     )
-    if backend.is_linear_att_mixed_model:
-        linear_att_mtp_state_index_update(
-            req_to_mtp_state_index=backend.model.req_manager.req_to_mtp_state_index,
-            b_req_mtp_start_loc=b_req_mtp_start_loc,
-            b_req_idx=b_req_idx,
-            b_mtp_index=b_mtp_index,
-            accepted_index=accepted_index,
-            verify_width=backend.max_draft_step + 1,
-        )
-    return accept_lengths, accepted_index
 
 
 def flush_staged_constraint_tokens(backend: ModeBackend) -> None:

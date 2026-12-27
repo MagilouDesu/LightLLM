@@ -12,6 +12,7 @@ from lightllm.server.router.model_infer.mtp_speculative.proposers.base import (
 )
 from lightllm.server.router.model_infer.mtp_speculative.proposers.proposal_type import EagleSpecProposal
 from lightllm.server.router.model_infer.pin_mem_manager import g_pin_mem_manager
+from lightllm.utils.device_utils import is_corex
 from lightllm.utils.envs_utils import get_env_start_args, get_page_size
 
 
@@ -23,6 +24,20 @@ class EagleWithAttProposer(BaseSpecProposer):
         # MetaX 仅在分页分配 KV 时需要回传尾行。
         platform = get_env_start_args().hardware_platform
         return platform == "corex" or (platform == "maca" and get_page_size() > 1)
+
+    @staticmethod
+    def _fits_draft_page(model_input: ModelInput, steps: int) -> bool:
+        # 最后接受的行号仍在设备上。用 CPU 端的分配表检查所有可能的尾部槽位，
+        # 无需等待验证结果回传。
+        slots = model_input.mem_indexes_cpu
+        page = get_page_size()
+        return (
+            steps < page
+            and slots is not None
+            and slots.device.type == "cpu"
+            and slots.numel() == model_input.batch_size
+            and all(slot >= 0 and slot % page + steps < page for slot in slots.tolist())
+        )
 
     @staticmethod
     def _eager_verify_group_size(draft_model, batch_size, req_num):
@@ -67,9 +82,7 @@ class EagleWithAttProposer(BaseSpecProposer):
             b_next_token_ids=target_next_token_ids,
             mtp_draft_input_hiddens=target_model_output.mtp_collector.spec_hidden,
         )
-        draft = self.backend.draft_models[0]
-        prefill = getattr(draft, "prefill_eagle_kv", draft.forward)
-        prefill(draft_input)
+        self.backend.draft_models[0].prefill_draft_kv(draft_input)
 
     def propose_next(
         self,
@@ -87,9 +100,7 @@ class EagleWithAttProposer(BaseSpecProposer):
         后续级别只保留每个请求一行，使用临时 KV slot 递归生成剩余候选。
         """
 
-        req_num = int(b_req_mtp_start_loc.shape[0])
-        proposal_token_ids_by_step = []
-        schedule_scores_by_step = []
+        req_num = b_req_mtp_start_loc.shape[0]
 
         assert draft_step > 0, "EAGLE attention requires draft_step to be greater than 0 to maintain draft KV state"
         assert not target_model_input.is_prefill
@@ -105,8 +116,11 @@ class EagleWithAttProposer(BaseSpecProposer):
 
         tail_seq_cpu = None
         tail_mem_ready = None
-        # 同流回传尾行长度和槽位，只需等待第二次复制。
-        if draft_step > 1 and req_num > 0 and not target_model_input.b_seq_len.is_cpu and self._async_tail_copy:
+        copy_tail = draft_step > 1 and req_num > 0 and not target_model_input.b_seq_len.is_cpu and self._async_tail_copy
+        reuse_page = copy_tail and is_corex() and not self.enable_dynmaic_mtp and self._fits_draft_page(
+            target_model_input, draft_step - 1
+        )
+        if copy_tail and not reuse_page:
             tail_seq_cpu = g_pin_mem_manager.async_copy_from_gpu_tensor(
                 key="eagle_tail_seq",
                 gpu_tensor=target_model_input.b_seq_len.index_select(0, accepted_tail_rows),
@@ -128,38 +142,39 @@ class EagleWithAttProposer(BaseSpecProposer):
             verify_draft_input.draft_tail_rows = accepted_tail_rows
         extend_output = draft_model.forward(verify_draft_input)
 
-        # 每个请求只用最后接受的行生成草稿。
+        schedule_scores_by_step = []
+        if self.enable_dynmaic_mtp:
+
+            def draft_argmax(output):
+                ids, probs = self._gen_argmax_token_ids_and_prob(output)
+                schedule_scores_by_step.append(probs.float())
+                return ids
+
+        else:
+            draft_argmax = getattr(draft_model, "sharded_draft_argmax", self._gen_argmax_token_ids)
+
         greedy_ids = extend_output.mtp_collector.draft_token_ids
         if greedy_ids is not None:
             draft_token_ids = greedy_ids.index_select(0, accepted_tail_rows)
         else:
             accepted_tail_output = ModelOutput(logits=extend_output.logits.index_select(0, accepted_tail_rows))
-            if self.enable_dynmaic_mtp:
-                draft_token_ids, draft_token_probs = self._gen_argmax_token_ids_and_prob(accepted_tail_output)
-                schedule_scores_by_step.append(draft_token_probs.float().unsqueeze(1))
-            else:
-                draft_token_ids = self._gen_argmax_token_ids(accepted_tail_output)
-
+            draft_token_ids = draft_argmax(accepted_tail_output)
         if draft_step == 1:
             return EagleSpecProposal(
                 token_ids=draft_token_ids.unsqueeze(1),
                 extra_mem_indexes_cpu=[],
-                schedule_scores=schedule_scores_by_step[0] if self.enable_dynmaic_mtp else None,
+                schedule_scores=schedule_scores_by_step[0].unsqueeze(1) if schedule_scores_by_step else None,
             )
 
-        proposal_token_ids_by_step.append(draft_token_ids.unsqueeze(1))
-        # 一次 Triton kernel 合并抽取 accepted-tail 的 hidden、请求索引、
-        # 序列长度、position delta 和共享 radix 元数据，构造 req_num 行的
-        # 单 token decode 输入。通用算子同时返回 accepted-tail input ids，
-        # 因而这里传入与 verify 布局一致的 target_next_token_ids；EAGLE
-        # 递归 token 来自上面的 draft logits，不使用 selected_rows.input_ids。
+        proposal_token_ids_by_step = [draft_token_ids]
+        # 递归 token 来自 draft logits，单 token 的 MTP 索引恒为零，跳过这两列的抽取。
         selected_rows = select_accepted_tail_rows(
             b_req_mtp_start_loc=b_req_mtp_start_loc,
             accept_len=accept_len,
-            input_ids=target_next_token_ids,
+            input_ids=None,
             hidden=extend_output.mtp_collector.spec_hidden,
             b_req_idx=target_model_input.b_req_idx,
-            b_mtp_index=target_model_input.b_mtp_index,
+            b_mtp_index=None,
             b_seq_len=target_model_input.b_seq_len,
             mem_indexes=target_model_input.mem_indexes,
             b_shared_seq_len=target_model_input.b_shared_seq_len,
@@ -167,27 +182,27 @@ class EagleWithAttProposer(BaseSpecProposer):
             b_position_delta=target_model_input.b_position_delta,
         )
         extra_allocations = []
-        if tail_mem_ready is not None:
-            tail_mem_ready.wait()
-            alloc_seq_len = tail_seq_cpu
-            alloc_mem_indexes = tail_mem_ready.tensor
+        if reuse_page:
+            # 这段后缀仅供独立的草稿层使用。主模型已持有该页，
+            # 因此无需释放临时页。
+            tail = selected_rows.mem_indexes
+            offsets = torch.arange(1, draft_step, device=tail.device, dtype=tail.dtype)
+            extra_mem_indexes = (tail[None, :] + offsets[:, None]).reshape(-1)
         else:
-            alloc_seq_len = selected_rows.b_seq_len
-            alloc_mem_indexes = selected_rows.mem_indexes
-        extra_mem_indexes_cpu = mtp_utils.alloc_eagle_mem_indexes(
-            alloc_seq_len,
-            alloc_mem_indexes,
-            draft_step - 1,
-            allocations=extra_allocations,
-        )
-        extra_mem_indexes = extra_mem_indexes_cpu.to(
-            device=target_next_token_ids.device, non_blocking=True
-        )
-        draft_hidden = selected_rows.hidden
-        draft_seq_lens = selected_rows.b_seq_len + 1
+            if tail_mem_ready is not None:
+                tail_mem_ready.wait()
+                alloc_seq_len = tail_seq_cpu
+                alloc_mem_indexes = tail_mem_ready.tensor
+            else:
+                alloc_seq_len = selected_rows.b_seq_len
+                alloc_mem_indexes = selected_rows.mem_indexes
+            extra_mem_indexes_cpu = mtp_utils.alloc_eagle_mem_indexes(
+                alloc_seq_len, alloc_mem_indexes, draft_step - 1, allocations=extra_allocations
+            )
+            extra_mem_indexes = extra_mem_indexes_cpu.to(device=target_next_token_ids.device, non_blocking=True)
         max_kv_seq_len = target_model_input.max_kv_seq_len
         draft_input = copy.copy(target_model_input)
-        draft_input.is_prefill = False
+        draft_input.mtp_draft_input_hiddens = selected_rows.hidden
         draft_input.batch_size = req_num
         draft_input.b_req_idx = selected_rows.b_req_idx
         draft_input.b_mtp_index = g_pin_mem_manager.get_const_gpu_tensor(
@@ -196,7 +211,7 @@ class EagleWithAttProposer(BaseSpecProposer):
             fill_value=0,
             dtype=target_model_input.b_mtp_index.dtype,
         )
-        draft_input.b_seq_len = draft_seq_lens
+        draft_input.b_seq_len = selected_rows.b_seq_len
         draft_input.b_position_delta = selected_rows.b_position_delta
         draft_input.b_shared_seq_len = selected_rows.b_shared_seq_len
         draft_input.b_shared_radix_node_id = selected_rows.b_shared_radix_node_id
@@ -204,28 +219,23 @@ class EagleWithAttProposer(BaseSpecProposer):
         draft_input.multimodal_params = [{"images": [], "audios": []} for _ in range(req_num)]
 
         for step in range(1, draft_step):
+            # select_accepted_tail_rows 为序列长度分配了独立缓冲区，可原地更新。
+            draft_input.b_seq_len.add_(1)
             mem_start = (step - 1) * req_num
             draft_input.input_ids = draft_token_ids
-            draft_input.mtp_draft_input_hiddens = draft_hidden
             draft_input.mem_indexes = extra_mem_indexes[mem_start : mem_start + req_num]
             draft_input.max_kv_seq_len = max_kv_seq_len + step
             draft_input.total_token_num = req_num * draft_input.max_kv_seq_len
             draft_output = draft_model.forward(draft_input)
-            draft_hidden = draft_output.mtp_collector.spec_hidden
+            draft_input.mtp_draft_input_hiddens = draft_output.mtp_collector.spec_hidden
 
-            if draft_output.mtp_collector.draft_token_ids is not None:
-                # 下次图回放会覆盖输出缓冲区。
-                draft_token_ids = draft_output.mtp_collector.draft_token_ids.clone()
-            elif self.enable_dynmaic_mtp:
-                draft_token_ids, draft_token_probs = self._gen_argmax_token_ids_and_prob(draft_output)
-                schedule_scores_by_step.append(draft_token_probs.float().unsqueeze(1))
-            else:
-                draft_token_ids = self._gen_argmax_token_ids(draft_output)
-            proposal_token_ids_by_step.append(draft_token_ids.unsqueeze(1))
-            draft_seq_lens.add_(1)
+            greedy_ids = draft_output.mtp_collector.draft_token_ids
+            # 图回放会覆盖输出，保留本轮的候选。
+            draft_token_ids = greedy_ids.clone() if greedy_ids is not None else draft_argmax(draft_output)
+            proposal_token_ids_by_step.append(draft_token_ids)
 
-        proposal_token_ids = torch.cat(proposal_token_ids_by_step, dim=1)
-        schedule_scores = torch.cat(schedule_scores_by_step, dim=1) if self.enable_dynmaic_mtp else None
+        proposal_token_ids = torch.stack(proposal_token_ids_by_step, dim=1)
+        schedule_scores = torch.stack(schedule_scores_by_step, dim=1) if schedule_scores_by_step else None
         return EagleSpecProposal(
             token_ids=proposal_token_ids,
             extra_mem_indexes_cpu=extra_allocations,

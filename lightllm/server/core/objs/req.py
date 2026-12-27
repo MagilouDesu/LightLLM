@@ -11,7 +11,7 @@ from .token_chunck_hash_list import TokenHashList, CpuCachePageList, TokenPageLe
 from lightllm.server.req_id_generator import convert_sub_id_to_group_id
 from lightllm.utils.envs_utils import get_unique_server_name
 from lightllm.utils.envs_utils import get_env_start_args
-from lightllm.utils.config_utils import is_linear_att_mixed_model
+from lightllm.utils.config_utils import QWEN4_MODEL_TYPES, get_model_type_v1, is_linear_att_mixed_model
 from lightllm.utils.kv_cache_utils import compute_token_list_hash
 from typing import Any, Dict, List, Union
 from lightllm.utils.log_utils import init_logger
@@ -282,7 +282,12 @@ class Req(ctypes.Structure):
     def _fill_linear_att_token_hash(self):
         self.linear_att_token_hash_list = TokenHashList()
         self.linear_att_token_hash_list.clear()
-        hash_values = compute_token_list_hash(self.get_prompt_ids(), get_env_start_args().linear_att_hash_page_size)
+        args = get_env_start_args()
+        # EAGLE 输入左移一位，页末草稿 KV 还依赖下一页的首个 token。
+        include_next = args.mtp_mode == "eagle_with_att" and get_model_type_v1() in QWEN4_MODEL_TYPES
+        hash_values = compute_token_list_hash(
+            self.get_prompt_ids(), args.linear_att_hash_page_size, include_next_token=include_next
+        )
         self.linear_att_token_hash_list.fill(hash_values)
         return
 
