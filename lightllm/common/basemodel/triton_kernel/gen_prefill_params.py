@@ -4,7 +4,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["size"])
 def _gen_cumsum_pad0_kernel(
     b_q_seq_len,
     b1_cu_q_seq_len,
@@ -12,17 +12,18 @@ def _gen_cumsum_pad0_kernel(
     b1_cu_kv_seq_len,
     size,
     b_kv_seq_len_stride_0,
-    BLOCK: tl.constexpr,  # num_warps
+    decode_positions,
+    BLOCK: tl.constexpr,
 ):
     offs = tl.arange(0, BLOCK)
-    start_value = tl.cast(0, dtype=tl.int64)
-
-    for start_index in range(0, size, BLOCK):
-        current_offs = start_index + offs
-        in_data = tl.load(b_q_seq_len + current_offs, mask=current_offs < size, other=0)
-        in_data = tl.cumsum(in_data) + start_value
-        start_value = tl.max(in_data, 0)
-        tl.store(b1_cu_q_seq_len + current_offs + 1, in_data, mask=current_offs < size)
+    if decode_positions is None:
+        start_value = tl.cast(0, tl.int64)
+        for start_index in range(0, size, BLOCK):
+            current_offs = start_index + offs
+            in_data = tl.load(b_q_seq_len + current_offs, mask=current_offs < size, other=0)
+            in_data = tl.cumsum(in_data) + start_value
+            start_value = tl.max(in_data, 0)
+            tl.store(b1_cu_q_seq_len + current_offs + 1, in_data, mask=current_offs < size)
 
     # pad 0
     tl.store(b1_cu_q_seq_len + 0, 0)
@@ -31,6 +32,11 @@ def _gen_cumsum_pad0_kernel(
     for start_index in range(0, size, BLOCK):
         current_offs = start_index + offs
         in_data = tl.load(b_kv_seq_len + current_offs * b_kv_seq_len_stride_0, mask=current_offs < size, other=0)
+        if decode_positions is not None:
+            # 解码时每行只有一个查询，EAGLE 验证行也一样。
+            tl.store(b_q_seq_len + current_offs, 1, mask=current_offs < size)
+            tl.store(b1_cu_q_seq_len + current_offs + 1, current_offs + 1, mask=current_offs < size)
+            tl.store(decode_positions + current_offs, in_data - 1, mask=current_offs < size)
         in_data = tl.cumsum(in_data) + start_value
         start_value = tl.max(in_data, 0)
         tl.store(b1_cu_kv_seq_len + current_offs + 1, in_data, mask=current_offs < size)
@@ -40,7 +46,8 @@ def _gen_cumsum_pad0_kernel(
 
 
 @torch.no_grad()
-def gen_cumsum_pad0_tensor(b_q_seq_len: torch.Tensor, b_kv_seq_len: torch.Tensor):
+def gen_cumsum_pad0_tensor(b_q_seq_len: torch.Tensor, b_kv_seq_len: torch.Tensor, *, decode_positions=None):
+    """传入解码位置输出缓冲区时，同时将每行查询长度设为 1 并写入位置。"""
     assert len(b_q_seq_len.shape) == 1
     assert b_q_seq_len.shape == b_kv_seq_len.shape
     assert b_q_seq_len.is_contiguous()
@@ -54,6 +61,7 @@ def gen_cumsum_pad0_tensor(b_q_seq_len: torch.Tensor, b_kv_seq_len: torch.Tensor
         b1_cu_kv_seq_len,
         b_q_seq_len.shape[0],
         b_kv_seq_len.stride(0),
+        decode_positions,
         BLOCK=1024,
         num_warps=4,
     )
