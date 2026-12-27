@@ -512,3 +512,57 @@ class CoreXLinearAttMemOperator(LinearAttMemOperator):
         src = src_mem_index.to(device=device, dtype=torch.int64, non_blocking=True)
         dst = dst_mem_index.to(device=device, dtype=torch.int64, non_blocking=True)
         _copy_corex_paged_kv(self.mem_manager.k_cache, self.mem_manager.v_cache, src, dst)
+
+    def load_cpu_cache_to_gpu(self, mem_indexes, page_indexes, cpu_cache_client, req):
+        self._move_cpu_pages(mem_indexes, page_indexes, cpu_cache_client, req)
+
+    def offload_gpu_kv_to_cpu_cache(self, mem_indexes, page_indexes, page_readies, cpu_cache_client, req):
+        self._move_cpu_pages(mem_indexes, page_indexes, cpu_cache_client, req, page_readies)
+
+    def _move_cpu_pages(self, mem_indexes, page_indexes, client, req, ready=None):
+        from lightllm.common.basemodel.triton_kernel.corex_linear_cpu_cache import copy_corex_cpu_pages
+        from lightllm.server.router.model_infer.infer_batch import g_infer_context
+
+        radix = g_infer_context.radix_cache
+        manager = g_infer_context.req_manager
+        page_tokens = get_env_start_args().cpu_cache_token_page_size
+        count, tail = divmod(len(mem_indexes), page_tokens)
+        big = radix.linear_att_big_page_buffers
+        small = radix.linear_att_small_page_buffers
+        rank = get_current_rank_in_dp()
+        cache, = client.cpu_kv_cache_tensor
+
+        def move(start, end, buffers, ids):
+            state_ids = torch.tensor(ids, dtype=torch.int32, device="cpu", pin_memory=True)
+            copy_corex_cpu_pages(
+                self.mem_manager, manager, buffers, state_ids.to(mem_indexes.device, non_blocking=True),
+                mem_indexes[start * page_tokens : end * page_tokens], page_indexes[start:end],
+                None if ready is None else ready[start:end], cache, rank, page_tokens,
+            )
+
+        if count:
+            if ready is None:
+                ids = big.alloc_state_cache(count)
+                assert ids is not None
+                start = req.cur_kv_len - len(mem_indexes)
+                for i, idx in enumerate(ids, 1):
+                    req.linear_att_len_to_big_page_id[start + i * page_tokens] = idx
+            else:
+                ids = radix.get_big_page_ids_by_node(req.shared_kv_node)[:count]
+                ids.extend(req.linear_att_len_to_big_page_id[i * page_tokens] for i in range(len(ids) + 1, count + 1))
+            move(0, count, big, ids)
+            last_buffers, last_idx = big, ids[-1]
+
+        if tail:
+            # 直接搬运小页状态，避免连续异步卸载复用同一个临时页。
+            if ready is None:
+                radix.free_one_small_page_linear_att_buffer()
+                req.tail_linear_att_small_page_buffer_id = small.alloc_one_state_cache()
+            last_buffers, last_idx = small, req.tail_linear_att_small_page_buffer_id
+            if last_idx is None:
+                # 小页全部在用时只恢复本次请求，不占用新的前缀快照。
+                last_buffers, last_idx = big, self.mem_manager.CPU_CACHE_BIG_PAGE_LOAD_TEMP_BUFFER_ID
+            move(count, count + 1, last_buffers, [last_idx])
+
+        if ready is None:
+            manager.restore_linear_att_state(req, last_buffers, last_idx, non_blocking=True)

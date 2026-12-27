@@ -12,7 +12,7 @@ from .operator.linear_att import (
     NpuLinearAttMemOperator,
 )
 from .npu_mem_manager import NPUInt8KVMemoryManager, NPUInt8KVOperator
-from lightllm.utils.device_utils import get_target_device, is_maca
+from lightllm.utils.device_utils import get_target_device, is_corex, is_maca
 from typing import Tuple, Any, List
 
 logger = init_logger(__name__)
@@ -866,13 +866,7 @@ class CoreXQwen3NextMemManager(Qwen3NextMemManager):
 
     @staticmethod
     def supported(dtype: torch.dtype) -> bool:
-        start_args = get_env_start_args()
-        return (
-            start_args.hardware_platform == "corex"
-            and get_page_size() > 1
-            and not start_args.enable_cpu_cache
-            and dtype in (torch.float16, torch.bfloat16)
-        )
+        return is_corex() and get_page_size() > 1 and dtype in (torch.float16, torch.bfloat16)
 
     def get_att_input_params(self, layer_index: int) -> Tuple[Any, Any]:
         layer_index = self.get_full_att_cache_layer_index(layer_index)

@@ -34,6 +34,7 @@ class LinearAttCacheConfig:
     draft_full_att_kv_layer_num: int = 0
     # SenseNova Loop passes the execution-layer layout. Empty keeps the interval formulas.
     layer_types: tuple = ()
+    cpu_cache_extra_bytes: int = 0
 
     def __post_init__(self):
         if not self.layer_types:
@@ -135,7 +136,7 @@ class LinearAttCacheConfig:
         b = self.get_cpu_cache_conv_bytes()
         c = self.get_cpu_cache_ssm_bytes()
 
-        return triton.cdiv(a + b + c, 16) * 16
+        return triton.cdiv(a + b + c + self.cpu_cache_extra_bytes, 16) * 16
 
     def get_cpu_cache_full_att_packed_bytes_per_rank_token_layer(self) -> int:
         kv_bytes = 2 * self.full_att_num_kv_heads * self.full_att_head_dim
@@ -201,7 +202,7 @@ class LinearAttCacheConfig:
             interval = llm_config["full_attention_interval"]
 
         tp_world_size = args.tp // args.dp
-        return LinearAttCacheConfig(
+        config = LinearAttCacheConfig(
             tp_world_size=tp_world_size,
             full_att_all_num_kv_heads=llm_config["num_key_value_heads"],
             full_att_dtype=get_torch_dtype(args.data_type),
@@ -222,3 +223,8 @@ class LinearAttCacheConfig:
             draft_full_att_kv_layer_num=get_added_mtp_kv_layer_num(),
             layer_types=tuple(layer_types),
         )
+        if model_type in QWEN4_MODEL_TYPES and args.enable_cpu_cache:
+            from lightllm.models.qwen4_moe.cpu_cache import extra_page_bytes
+
+            config.cpu_cache_extra_bytes = extra_page_bytes(llm_config, config, args)
+        return config

@@ -1,4 +1,3 @@
-import threading
 import torch.distributed as dist
 import torch
 import dataclasses
@@ -7,11 +6,10 @@ from functools import lru_cache
 from typing import Any, Optional, List, Deque
 from collections import deque
 from lightllm.server.multi_level_kv_cache.cpu_cache_client import CpuKvCacheClient
-from lightllm.utils.config_utils import is_linear_att_mixed_model
+from lightllm.utils.device_utils import is_corex
 from lightllm.utils.envs_utils import get_env_start_args
 from ..infer_batch import InferReq
-from lightllm.utils.dist_utils import create_new_group_for_current_dp, dist_barrier 
-from lightllm.common.basemodel.triton_kernel.kv_cache_offload import offload_gpu_kv_to_cpu, load_cpu_kv_to_gpu
+from lightllm.utils.dist_utils import create_new_group_for_current_dp, dist_barrier
 from lightllm.server.router.model_infer.infer_batch import g_infer_context
 from lightllm.utils.log_utils import init_logger
 
@@ -31,11 +29,17 @@ class MultiLevelKvCacheModule(object):
 
         self.gloo_group = create_new_group_for_current_dp("gloo")
         self.filter_group = create_new_group_for_current_dp("gloo")
-        self.init_sync_group = create_new_group_for_current_dp(self.backend_runtime.dist_backend)
-        dist_barrier(group=self.init_sync_group)
-        self.offload_sync_group = create_new_group_for_current_dp(self.backend_runtime.dist_backend)
-        dist_barrier(group=self.offload_sync_group)
-        self.offload_sync_tensor = torch.empty((1,), dtype=torch.int32, device=self.target_device)
+        # CoreX 上缓存流与模型流并发使用同一个 GPU 通信组可能死锁。
+        # 回迁后用 Gloo 同步，卸载时只回收所有 rank 都已完成的队首任务。
+        if is_corex():
+            self.init_sync_group = self.gloo_group
+            self.completed_count = torch.empty(1, dtype=torch.int32, device="cpu")
+        else:
+            self.init_sync_group = create_new_group_for_current_dp(self.backend_runtime.dist_backend)
+            dist_barrier(group=self.init_sync_group)
+            self.offload_sync_group = create_new_group_for_current_dp(self.backend_runtime.dist_backend)
+            dist_barrier(group=self.offload_sync_group)
+            self.offload_sync_tensor = torch.empty((1,), dtype=torch.int32, device=self.target_device)
 
         self.page_index_buffer = torch.empty((1024 * 1024 * 4,), dtype=torch.int32, device=self.target_device)
         self.page_ready_buffer = torch.empty((1024 * 1024 * 4,), dtype=torch.bool, device=self.target_device)
@@ -66,101 +70,71 @@ class MultiLevelKvCacheModule(object):
     def load_cpu_cache_to_reqs(self, reqs: List[InferReq]):
         idle_token_num = g_infer_context.get_can_alloc_token_num()
         all_page_list = []
+        loaded_tokens = {}
         is_master_in_dp = self.backend.is_master_in_dp
+        batch_sync = is_corex()
+        req_manager = g_infer_context.req_manager
         for req in reqs:
             page_list = req.shm_req.cpu_cache_match_page_indexes.get_all()
-            # 需要返回 prompt logprobs 的请求不应加载 cpu cache：
-            # 命中后会复用缓存 kv、跳过推理，拿不到对应 logprobs。
-            # match 侧通常已跳过；这里仍要 deref 已 match 的 page，避免引用泄漏。
-            if req.sampling_param.shm_param.prompt_logprobs >= 0:
-                if is_master_in_dp:
-                    req.shm_req.cpu_prompt_cache_len = 0
+            # 跳过回载的请求也要归还已匹配的 CPU 页。
+            if is_master_in_dp:
                 all_page_list.extend(page_list)
+            if not page_list or req.sampling_param.shm_param.prompt_logprobs >= 0:
                 continue
 
-            page_len_list = req.shm_req.token_hash_page_len_list.get_all()
-            page_len_start_list = [0] + page_len_list
-            assert len(page_list) <= len(page_len_list)
-
-            if page_list:
-                match_tokens = page_len_list[len(page_list) - 1]
-            else:
-                match_tokens = 0
-
-            # 更新命中的 cpu kv cache 长度, 减去radix cache和disk cache的部分.
-            if is_master_in_dp:
-                req.shm_req.cpu_prompt_cache_len = max(
-                    0, match_tokens - req.cur_kv_len - req.shm_req.disk_prompt_cache_len
-                )
-
+            page_ends = req.shm_req.token_hash_page_len_list.get_all()
+            assert len(page_list) <= len(page_ends)
+            match_tokens = page_ends[len(page_list) - 1]
             need_token_num = match_tokens - req.cur_kv_len
-            # 多匹配了一定数量的token同时请求长度大于一定的长度，才进行复制操作，不然操作效率不高，代价过高
-            if need_token_num >= 128 and req.shm_req.input_len >= 256:
-                if need_token_num <= idle_token_num:
-                    if self.backend.radix_cache is not None:
-                        g_infer_context.radix_cache.free_radix_cache_to_get_enough_token(need_token_num=need_token_num)
+            if need_token_num < 128 or req.shm_req.input_len < 256 or need_token_num > idle_token_num:
+                continue
 
-                    # 计算需要加载的页面（只加载未匹配的部分）
-                    ready_page_num = bisect.bisect_right(page_len_list, req.cur_kv_len)
-                    assert ready_page_num <= len(page_list)
-                    need_pages = page_list[ready_page_num:]  # 只取需要的页面
+            if self.backend.radix_cache is not None:
+                g_infer_context.radix_cache.free_radix_cache_to_get_enough_token(need_token_num=need_token_num)
+            mem_indexes = req_manager.mem_manager.alloc(need_size=need_token_num)
+            idle_token_num -= need_token_num
+            if self.need_sync_compute_stream():
+                g_infer_context.get_overlap_stream().synchronize()
 
-                    mem_indexes = g_infer_context.req_manager.mem_manager.alloc(need_size=need_token_num)
-
-                    if self.need_sync_compute_stream():
-                        # TODO fa3 现在必须使用同步模式, 未来需要移除
-                        g_infer_context.get_overlap_stream().synchronize()
-
-                    mem_manager = self.backend.model.mem_manager
-                    req_manager = self.backend.model.req_manager
-
-                    mem_indexes_cuda = mem_indexes.to(device=self.target_device, non_blocking=True)
-                    page_indexes_cuda = torch.tensor(
-                        need_pages, dtype=torch.int32, device="cpu"
-                    ).to(device=mem_indexes_cuda.device, non_blocking=True)
-                    # 因为在支持 linear att 以后，所有的页面加载必须要按照 page页面的整数倍来做，
-                    # 不然可能导致页面数据不完整，导致无法从kv中恢复完整的 linear att状态，所以
-                    # 这里需要进行pad操作，使操作的页面是完整的。
-                    _start = page_len_start_list[ready_page_num]
-
-                    _end = req.cur_kv_len
-                    assert 0 <= _start <= _end, f"invalid pad range [{_start}, {_end}]"
-                    mem_indexes_cuda = torch.cat(
-                        [req_manager.req_to_token_indexs[req.req_idx, _start:_end], mem_indexes_cuda]
-                    )
-
-                    assert (
-                        len(mem_indexes_cuda) == page_len_list[len(page_list) - 1] - page_len_start_list[ready_page_num]
-                    )
-
-                    # 更新 req 状态。
-                    idle_token_num -= need_token_num
-                    g_infer_context.req_manager.req_to_token_indexs[
-                        req.req_idx, req.cur_kv_len : (req.cur_kv_len + need_token_num)
-                    ] = mem_indexes
-                    req.cur_kv_len = req.cur_kv_len + need_token_num
-
-                    mem_manager.operator.load_cpu_cache_to_gpu(
-                        mem_indexes=mem_indexes_cuda,
-                        page_indexes=page_indexes_cuda,
-                        cpu_cache_client=self.cpu_cache_client,
-                        req=req,
-                    )
-
+            # 首个 CPU 页可能与 GPU 前缀重叠。直接复用请求槽位表中的整页区间，
+            # 只上传新增槽位，避免重复拷贝及拼接。
+            ready_pages = bisect.bisect_right(page_ends, req.cur_kv_len)
+            start = page_ends[ready_pages - 1] if ready_pages else 0
+            slots = req_manager.req_to_token_indexs[req.req_idx]
+            slots[req.cur_kv_len : match_tokens].copy_(mem_indexes, non_blocking=True)
+            pages = torch.tensor(page_list[ready_pages:], dtype=torch.int32, device="cpu", pin_memory=True)
+            req.cur_kv_len = match_tokens
+            req_manager.mem_manager.operator.load_cpu_cache_to_gpu(
+                mem_indexes=slots[start:match_tokens],
+                page_indexes=pages.to(device=self.target_device, non_blocking=True),
+                cpu_cache_client=self.cpu_cache_client,
+                req=req,
+            )
+            loaded_tokens[req.req_idx] = need_token_num
+            if not batch_sync:
                 self.backend_runtime.current_stream().synchronize()
 
-                if self.backend.is_master_in_dp:
-                    req.shm_req.shm_cur_kv_len = req.cur_kv_len
-
-            all_page_list.extend(page_list)
-
+        # CoreX 的回载和线性状态恢复都排在当前流上。整批完成且各卡到齐后，
+        # 才能发布可用长度并归还共享的 CPU 页。
+        if batch_sync and loaded_tokens:
+            self.backend_runtime.current_stream().synchronize()
         dist_barrier(group=self.init_sync_group)
-
-        if self.backend.is_master_in_dp:
+        if not is_master_in_dp:
+            return
+        for req in reqs:
+            # 磁盘命中位于匹配前缀的末尾，只统计实际回载且未被 GPU 前缀覆盖的部分。
+            loaded = loaded_tokens.get(req.req_idx, 0)
+            shm_req = req.shm_req
+            shm_req.disk_prompt_cache_len = min(shm_req.disk_prompt_cache_len, loaded)
+            shm_req.cpu_prompt_cache_len = loaded - shm_req.disk_prompt_cache_len
+            if loaded:
+                shm_req.shm_cur_kv_len = req.cur_kv_len
+        if all_page_list:
             self.cpu_cache_client.lock.acquire_sleep1ms()
-            self.cpu_cache_client.deref_pages(page_list=all_page_list)
-            self.cpu_cache_client.lock.release()
-        return
+            try:
+                self.cpu_cache_client.deref_pages(page_list=all_page_list)
+            finally:
+                self.cpu_cache_client.lock.release()
 
     def offload_finished_reqs_to_cpu_cache(self, finished_reqs: List[InferReq]) -> List[InferReq]:
         """
@@ -169,7 +143,8 @@ class MultiLevelKvCacheModule(object):
         # 如果开启了cpu cache，将达到finished状态的请求开启将gpu kv cache 卸载到 cpu cache中的操作。
         # 当 kv cache 卸载完成后，才会进行请求的真实退出操作。
         true_finished_reqs = []
-        cpu_stream = g_infer_context.get_cpu_kv_cache_stream()
+        # CoreX 上让卸载与模型计算按流顺序执行，避免搬页与下一轮 TP 通信并发。
+        cpu_stream = g_infer_context.get_overlap_stream() if is_corex() else g_infer_context.get_cpu_kv_cache_stream()
         for req in finished_reqs:
             # 只有 group_req_id 和 request_id 相同的请求才会被卸载到 cpu cache 中。
             # 这个限制是为了兼容 diverse 模式下的请求处理, 只有主请求才 offload kv 到 cpu
@@ -292,8 +267,8 @@ class MultiLevelKvCacheModule(object):
                 req=req,
             )
 
-            # 这个操作只是为了在offload 对应的cuda stream中，同步标记下对应的kv cache offload 操作已经完成，
-            if self.backend.dp_world_size > 1:
+            # CoreX 在回收任务时通过 Gloo 确认各卡进度。
+            if not is_corex() and self.backend.dp_world_size > 1:
                 dist.all_reduce(self.offload_sync_tensor, op=dist.ReduceOp.MAX, group=self.offload_sync_group)
 
             sync_event = self.backend_runtime.create_event()
@@ -328,40 +303,44 @@ class MultiLevelKvCacheModule(object):
         return move_block_size
 
     def update_cpu_cache_task_states(self):
-        if self.backend.is_master_in_dp:
-            trans_ok_tasks = []
-            while len(self.cpu_cache_handle_queue) != 0:
-                task: TransTask = self.cpu_cache_handle_queue.popleft()
-                if task.sync_event.query():
-                    trans_ok_tasks.append(task)
-                else:
-                    self.cpu_cache_handle_queue.appendleft(task)
-                    break
-            item_size = len(trans_ok_tasks)
-            dist.broadcast_object_list([item_size], group=self.filter_group, group_src=0)
-        else:
-            recv_list = [None]
-            dist.broadcast_object_list(recv_list, group=self.filter_group, group_src=0)
-            item_size = recv_list[0]
-            trans_ok_tasks: List[TransTask] = [self.cpu_cache_handle_queue.popleft() for _ in range(item_size)]
+        if not self.cpu_cache_handle_queue:
+            return
 
-        if item_size > 0:
-            page_array_list = [task.page_indexes.tolist() for task in trans_ok_tasks]
-            move_token_nums = [task.move_token_num for task in trans_ok_tasks]
-            if self.backend.is_master_in_dp:
-                self.cpu_cache_client.lock.acquire_sleep1ms()
-                # 分组update，避免不同请求的page交叉，导致disk cache hash不一致
-                for pages, move_token_num in zip(page_array_list, move_token_nums):
+        item_size = 0
+        if is_corex() or self.backend.is_master_in_dp:
+            for task in self.cpu_cache_handle_queue:
+                if not task.sync_event.query():
+                    break
+                item_size += 1
+
+        if self.backend.dp_world_size > 1:
+            if is_corex():
+                self.completed_count.fill_(item_size)
+                dist.all_reduce(self.completed_count, op=dist.ReduceOp.MIN, group=self.filter_group)
+                item_size = self.completed_count.item()
+            else:
+                count = [item_size]
+                dist.broadcast_object_list(count, group=self.filter_group, group_src=0)
+                item_size = count[0]
+
+        if not item_size:
+            return
+        trans_ok_tasks = [self.cpu_cache_handle_queue.popleft() for _ in range(item_size)]
+        if self.backend.is_master_in_dp:
+            self.cpu_cache_client.lock.acquire_sleep1ms()
+            try:
+                # 按请求分别发布，避免不同请求的页面交叉导致磁盘缓存哈希不一致。
+                for task in trans_ok_tasks:
                     self.cpu_cache_client.update_pages_status_to_ready(
-                        page_list=pages,
+                        page_list=task.page_indexes.tolist(),
                         deref=True,
                         disk_offload_enable=self.args.enable_disk_cache,
-                        token_num_in_page_list=move_token_num,
+                        token_num_in_page_list=task.move_token_num,
                     )
+            finally:
                 self.cpu_cache_client.lock.release()
-            for task in trans_ok_tasks:
-                task.req_obj.cpu_cache_task_status = InferReq._CpuCacheTaskStatus.FINISHED
-        return
+        for task in trans_ok_tasks:
+            task.req_obj.cpu_cache_task_status = InferReq._CpuCacheTaskStatus.FINISHED
 
 
 @dataclasses.dataclass
