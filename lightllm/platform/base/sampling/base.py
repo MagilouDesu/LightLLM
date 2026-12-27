@@ -58,6 +58,10 @@ class SamplingProtocol(Protocol):
         vocab_size: int,
     ) -> None: ...
 
+    def greedy_sample(
+        self, *, logits: torch.Tensor, return_logprobs: bool
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]: ...
+
     def top_p_top_k_sample(
         self,
         *,
@@ -65,6 +69,7 @@ class SamplingProtocol(Protocol):
         top_ps: torch.Tensor,
         top_ks: torch.Tensor,
         generators: List[Optional[torch.Generator]] | None = None,
+        max_top_k: int | None = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]: ...
 
 

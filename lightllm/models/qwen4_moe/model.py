@@ -1,9 +1,10 @@
 import json
 import os
+from dataclasses import replace
 
 import torch
 
-from lightllm.distributed.communication_op import dist_group_manager
+from lightllm.distributed.communication_op import all_gather_into_tensor, dist_group_manager
 from lightllm.models.registry import ModelRegistry
 from lightllm.utils.device_utils import is_corex
 from lightllm.utils.envs_utils import get_page_size
@@ -84,6 +85,56 @@ class Qwen4MoeTpPartModel(Qwen3_5MOETpPartModel):
             for group in dist_group_manager.groups:
                 if group.ixformer_reduce is not None:
                     group.ixformer_reduce.feature_shape = (hidden_size,)
+
+        vocab = self.pre_post_weight.lm_head_weight_.vocab_size
+        if not self._fixed_corex_eagle or tp == 1 or vocab % tp:
+            return
+        # 草稿模型只做分布式 argmax。主模型的 DP 后端和 RL 排名需要完整词表。
+        if not self.is_mtp_draft_model:
+            if self.args.dp != 1 or self.args.enable_rl:
+                return
+            from lightllm.platform.sampling.corex import min_split_topk_rows
+
+            self._min_split_topk_rows = min_split_topk_rows(self.args.sampling_backend, tp, vocab)
+            self.sharded_verify = self._sharded_verify
+        self.post_infer.keep_decode_logits_sharded = True
+
+    def _sharded_verify(self, model_input, decode_reqs, run_reqs):
+        from lightllm.platform.sampling.corex import MAX_COMPACT_TOP_K, sharded_greedy_sample, sharded_topk_sample
+
+        # 运行计算图前先确定通信方式，所有进程必须执行相同的集合通信。
+        ks = [req.unpenalized_top_k for req in decode_reqs]
+        if min(ks, default=0) <= 0:
+            return None
+        k = max(ks)
+        rows = len(run_reqs)
+        if k > 1 and (k > MAX_COMPACT_TOP_K or rows < self._min_split_topk_rows or rows % self.tp_world_size_):
+            return None
+
+        output = super().forward(model_input)
+        group = dist_group_manager.get_group(0)
+        if k == 1:
+            ids, logprobs = sharded_greedy_sample(
+                output.logits, self.tp_world_size_, group, return_logprobs=True, reqs=run_reqs
+            )
+        else:
+            ids, logprobs = sharded_topk_sample(output.logits.to(self.data_type), group.device_group, run_reqs, k)
+        return output, ids, logprobs
+
+    def forward(self, model_input):
+        output = super().forward(model_input)
+        if self.is_mtp_draft_model or model_input.is_prefill or not self.post_infer.keep_decode_logits_sharded:
+            return output
+        # 捕获的主模型图始终返回词表分片。如果调用方需要施加惩罚、
+        # 应用掩码或随机采样，则先恢复完整的 logits。
+        rows, width = output.logits.shape
+        local = output.logits.to(self.data_type)
+        gathered = local.new_empty((self.tp_world_size_ * rows, width))
+        all_gather_into_tensor(gathered, local, group=dist_group_manager.get_group(0))
+        # 每次图回放都返回同一个 ModelOutput 实例。
+        # 保持其中的本地张量与图捕获时的输出存储绑定。
+        logits = gathered.view(self.tp_world_size_, rows, width).transpose(0, 1)
+        return replace(output, logits=logits.reshape(rows, self.tp_world_size_ * width).float())
 
     def _init_prefill_cuda_graph(self):
         from lightllm.common.basemodel.prefill_cuda_graph import PrefillCudaGraph

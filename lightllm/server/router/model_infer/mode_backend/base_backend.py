@@ -944,8 +944,10 @@ class ModeBackend:
         return
 
     def _gen_argmax_token_ids(self, model_output: ModelOutput):
-        logits = model_output.logits
-        return torch.argmax(logits, dim=-1)
+        ids, _ = g_infer_context.platform_backend.sampling.greedy_sample(
+            logits=model_output.logits, return_logprobs=False
+        )
+        return ids
 
     def _gen_argmax_token_ids_and_prob(self, model_output: ModelOutput):
         logits = model_output.logits
@@ -971,6 +973,7 @@ class ModeBackend:
             logits,
             run_reqs,
             self.eos_id,
+            b_prefill_has_output_cpu=b_prefill_has_output_cpu,
             post_penalty_mask_func=(
                 (lambda adjusted_logits: mask_func(run_reqs, adjusted_logits)) if mask_func is not None else None
             ),

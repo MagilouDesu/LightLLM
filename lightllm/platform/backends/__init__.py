@@ -27,7 +27,7 @@ class MacaBackend(CudaBackend):
     pass
 
 
-@register_platform("corex", ops_fallback=("corex", "cuda_like"), sampling_fallback=("cuda_like",))
+@register_platform("corex", ops_fallback=("corex", "cuda_like"))
 class CorexBackend(CudaBackend):
     pass
 

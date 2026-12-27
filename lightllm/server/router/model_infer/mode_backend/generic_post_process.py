@@ -51,6 +51,7 @@ def sample(
     reqs: List[InferReq],
     eos_id: List[int] = [2],
     post_penalty_mask_func: Optional[Callable[[torch.Tensor], None]] = None,
+    b_prefill_has_output_cpu: Optional[Sequence[bool]] = None,
 ):
     # 三步 EAGLE 每请求验证四行，目前仅 64 个请求时统一采样有稳定收益。
     if (
@@ -150,25 +151,30 @@ def sample(
     if post_penalty_mask_func is not None:
         # Hard output constraints must be applied after penalties and temperature.
         post_penalty_mask_func(logits)
-    probs = torch.softmax(logits, dim=-1)
-
     if is_all_greedy:
-        batch_next_token_ids = torch.argmax(logits, -1)
+        return g_infer_context.platform_backend.sampling.greedy_sample(logits=logits, return_logprobs=True)
+
+    probs = torch.softmax(logits, dim=-1)
+    generators = None
+    if exist_req_use_random_seed:
+        # 中间分块不会输出 token，不能提前消耗请求自己的随机数。
+        generators = [
+            req.generator if b_prefill_has_output_cpu is None or b_prefill_has_output_cpu[i] else None
+            for i, req in enumerate(reqs)
+        ]
+    if skip_top_k and skip_top_p:
+        batch_next_token_ids = _random_sample(probs, generators)
     else:
-        generators = [req.generator for req in reqs] if exist_req_use_random_seed else None
-        if skip_top_k and skip_top_p:
-            batch_next_token_ids = _random_sample(probs, generators)
-        else:
-            batch_next_token_ids, batch_next_token_logprobs = (
-                g_infer_context.platform_backend.sampling.top_p_top_k_sample(
-                    probs=probs,
-                    top_ps=b_top_ps,
-                    top_ks=b_top_ks,
-                    generators=generators,
-                    **({"max_top_k": max_top_k} if g_infer_context.args.sampling_backend == "maca_triton" else {}),
-                )
-            )
-            return batch_next_token_ids.view(-1), batch_next_token_logprobs.view(-1)
+        # CPU 端已知本批请求的最大 k 值。直接传入该值，
+        # 可避免在投机解码的每一步都从设备读取标量。
+        batch_next_token_ids, batch_next_token_logprobs = g_infer_context.platform_backend.sampling.top_p_top_k_sample(
+            probs=probs,
+            top_ps=b_top_ps,
+            top_ks=b_top_ks,
+            generators=generators,
+            max_top_k=max_top_k,
+        )
+        return batch_next_token_ids.view(-1), batch_next_token_logprobs.view(-1)
 
     batch_next_token_probs = torch.gather(probs, dim=1, index=batch_next_token_ids.view(-1, 1))
     return batch_next_token_ids.view(-1), batch_next_token_probs.log().view(-1)
@@ -231,11 +237,11 @@ def sample_maca_vocab(output, k, p, mask_padding):
     probs, ids = output.topk(k, mask_padding)
     top_ps = probs.new_full((probs.shape[0],), p)
     _mask_top_p_maca(probs, top_ps)
-    sampled = _maca_sample_compact_topk(probs, output.vocab_size)
+    sampled = _sample_compact_topk(probs, output.vocab_size)
     return ids.gather(1, sampled).view(-1), probs.gather(1, sampled).log().view(-1)
 
 
-def _maca_sample_compact_topk(probs: torch.Tensor, vocab_size: int) -> torch.Tensor:
+def _sample_compact_topk(probs: torch.Tensor, vocab_size: int) -> torch.Tensor:
     smallest, largest = torch.aminmax(probs)
     torch._assert_async((smallest >= 0) & (largest < float("inf")), "invalid multinomial probabilities")
     torch._assert_async((probs.amax(dim=1) > 0).all(), "invalid multinomial distribution (sum of probabilities <= 0)")
@@ -258,7 +264,7 @@ def top_p_top_k_sample_maca(
     if generators is not None:
         sampled_index = _random_sample(probs_sort, generators).view(-1, 1)
     elif use_maca_kernels and probs_sort.shape[1] <= _MACA_COMPACT_TOPK_LIMIT:
-        sampled_index = _maca_sample_compact_topk(probs_sort, probs.shape[1])
+        sampled_index = _sample_compact_topk(probs_sort, probs.shape[1])
     else:
         if probs_sort.shape[-1] == probs.shape[-1]:
             sample_probs = probs_sort
@@ -352,13 +358,20 @@ def top_p_top_k_sample_sglang_kernel(
     return batch_next_token_ids.view(-1), torch.log(batch_next_token_probs).view(-1)
 
 
-def _random_sample(probs: torch.Tensor, generators: Sequence[Optional[torch.Generator]] | None = None):
-    q = torch.empty_like(probs)
+def _random_sample(
+    probs: torch.Tensor,
+    generators: Sequence[Optional[torch.Generator]] | None = None,
+    *,
+    vocab_size: int | None = None,
+):
+    q = torch.empty_like(probs) if vocab_size is None else probs.new_empty((probs.shape[0], vocab_size))
     q.exponential_()
     if generators is not None:
         for i, generator in enumerate(generators): 
             if generator is not None:
                 q[i].exponential_(generator=generator)
+    if vocab_size is not None:
+        q = q[:, : probs.shape[1]]
     return probs.div(q).argmax(dim=-1).view(-1)
 
 
@@ -369,7 +382,7 @@ def _get_post_sample_tensors(reqs: List[InferReq]):
     top_ks: List[int] = []
     length_penalty_param: List[int] = []
     mask_eos_reqs: List[bool] = []
-    is_all_greedy = True
+    max_top_k = 1
     skip_top_k = True
     skip_top_p = True
     exist_req_use_random_seed = False
@@ -390,8 +403,8 @@ def _get_post_sample_tensors(reqs: List[InferReq]):
         top_ps.append(shm_param.top_p)
         top_k_val = shm_param.top_k
         top_ks.append(top_k_val)
-        if top_k_val > 1:
-            is_all_greedy = False
+        if top_k_val > max_top_k:
+            max_top_k = top_k_val
         if top_k_val != req_obj.vocab_size:
             skip_top_k = False
         if shm_param.top_p != 1.0:
@@ -404,8 +417,6 @@ def _get_post_sample_tensors(reqs: List[InferReq]):
 
     req_idxes_cpu = g_pin_mem_manager.gen_from_list(key="req_idxes", data=req_idxes, dtype=torch.int32)
     temperatures_cpu = g_pin_mem_manager.gen_from_list(key="temperatures", data=temperatures, dtype=torch.float32)
-    top_ps_cpu = g_pin_mem_manager.gen_from_list(key="top_ps", data=top_ps, dtype=torch.float32)
-    top_ks_cpu = g_pin_mem_manager.gen_from_list(key="top_ks", data=top_ks, dtype=torch.int32)
     length_penalty_param_cpu = g_pin_mem_manager.gen_from_list(
         key="length_penalty_param", data=length_penalty_param, dtype=torch.int32
     )
@@ -421,11 +432,19 @@ def _get_post_sample_tensors(reqs: List[InferReq]):
         )
 
     target_device = g_infer_context.platform_backend.runtime.target_device()
+    # 贪心采样和不做截断的随机采样都无需读取逐行截断参数。
+    b_top_ps = b_top_ks = None
+    is_all_greedy = max_top_k == 1
+    if not is_all_greedy and not (skip_top_k and skip_top_p):
+        top_ps_cpu = g_pin_mem_manager.gen_from_list(key="top_ps", data=top_ps, dtype=torch.float32)
+        top_ks_cpu = g_pin_mem_manager.gen_from_list(key="top_ks", data=top_ks, dtype=torch.int32)
+        b_top_ps = top_ps_cpu.to(device=target_device, non_blocking=True)
+        b_top_ks = top_ks_cpu.to(device=target_device, non_blocking=True)
     return (
         req_idxes_cpu.to(device=target_device, non_blocking=True),
         temperatures_cpu.to(device=target_device, non_blocking=True),
-        top_ps_cpu.to(device=target_device, non_blocking=True),
-        top_ks_cpu.to(device=target_device, non_blocking=True),
+        b_top_ps,
+        b_top_ks,
         length_penalty_param_cpu.to(device=target_device, non_blocking=True),
         mask_eos_reqs_cpu.to(device=target_device, non_blocking=True),
         invalid_token_ids_cpu.to(device=target_device, non_blocking=True) if has_invalid_token_ids else None,
@@ -435,5 +454,5 @@ def _get_post_sample_tensors(reqs: List[InferReq]):
         skip_top_k,
         skip_top_p,
         exist_req_use_random_seed,
-        max(top_ks, default=0),
+        max_top_k,
     )

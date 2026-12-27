@@ -1,7 +1,8 @@
 import torch
 
-from lightllm.common.basemodel.batch_objs import ModelInput
+from lightllm.common.basemodel.batch_objs import ModelInput, ModelOutput
 from lightllm.common.basemodel.layer_infer.cache_tensor_manager import g_cache_manager
+from lightllm.distributed.communication_op import dist_group_manager
 from lightllm.models.draft_registry import DraftModelRegistry
 from lightllm.models.qwen4_moe.model import Qwen4MoeTpPartModel
 from lightllm.utils.config_utils import QWEN4_MODEL_TYPES
@@ -54,6 +55,16 @@ class Qwen4MoeMTPModel(Qwen4MoeTpPartModel):
 
     def _init_infer_layer(self):
         super()._init_infer_layer(start_layer_index=len(self.main_model.layers_infer))
+        if self.post_infer.keep_decode_logits_sharded:
+            self.sharded_draft_argmax = self._sharded_draft_argmax
+
+    def _sharded_draft_argmax(self, output: ModelOutput) -> torch.Tensor:
+        from lightllm.platform.sampling.corex import sharded_greedy_sample
+
+        ids, _ = sharded_greedy_sample(
+            output.logits, self.tp_world_size_, dist_group_manager.get_group(0), return_logprobs=False
+        )
+        return ids
 
     def _init_cudagraph(self):
         # EAGLE 首次前向会写入主模型的全部验证行。后续每次前向每个请求只有一行，
