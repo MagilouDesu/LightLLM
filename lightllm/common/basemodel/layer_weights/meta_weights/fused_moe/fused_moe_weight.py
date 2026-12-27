@@ -67,7 +67,8 @@ class FusedMoeWeight(BaseWeightTpl):
         self._init_config(network_config)
         self._init_redundancy_expert_params()
         self._init_parallel_params()
-        self.fuse_moe_impl = select_fuse_moe_impl(self.quant_method, self.enable_ep_moe)(
+        impl = select_fuse_moe_impl(self.quant_method, self.enable_ep_moe, dtype=self.data_type_)
+        self.fuse_moe_impl = impl(
             n_routed_experts=self.n_routed_experts,
             num_fused_shared_experts=self.num_fused_shared_experts,
             routed_scaling_factor=self.routed_scaling_factor,
@@ -360,9 +361,39 @@ class FusedMoeWeight(BaseWeightTpl):
             num_experts=self.local_n_routed_experts,
         )
         self.w1, self.w3 = w13_param_list
-        self.w1_list: List[WeightPack] = self._get_expert_weight_list(w13_param_list[0])
-        self.w3_list: List[WeightPack] = self._get_expert_weight_list(w13_param_list[1])
+        # 单专家与普通线性层共用分配逻辑，加载 MoE 权重前补回专家维度。
+        if self.local_n_routed_experts == 1 and self.w13.weight.ndim == 2:
+            for pack in (self.w13, self.w1, self.w3, self.w2):
+                pack.weight = pack.weight.unsqueeze(0)
+                if pack.weight_scale is not None:
+                    pack.weight_scale = pack.weight_scale.unsqueeze(0)
+                if pack.weight_zero_point is not None:
+                    pack.weight_zero_point = pack.weight_zero_point.unsqueeze(0)
+        self.w1_list: List[WeightPack] = self._get_expert_weight_list(self.w1)
+        self.w3_list: List[WeightPack] = self._get_expert_weight_list(self.w3)
         self.w2_list: List[WeightPack] = self._get_expert_weight_list(self.w2)
+        # 加载权重前先调整预分配存储的视图，使每个 K 分块中各输出通道的数据连续存放，
+        # 无需额外复制一份权重。
+        self.up_block_size = self._aligned_block_size("up_block_size", self.hidden_size)
+        if self.up_block_size:
+            experts, n, k = self.w13.weight.shape
+            self.w13.weight = self.w13.weight.view(experts, k // self.up_block_size, n, self.up_block_size)
+            self.w1.weight, self.w3.weight = self.w13.weight.chunk(2, dim=2)
+            for pack, view in zip(self.w1_list, self.w1.weight.unbind()):
+                pack.weight = view
+            for pack, view in zip(self.w3_list, self.w3.weight.unbind()):
+                pack.weight = view
+        self.down_block_size = self._aligned_block_size("down_block_size", intermediate_size)
+        if self.down_block_size:
+            experts, n, k = self.w2.weight.shape
+            self.w2.weight = self.w2.weight.view(experts, k // self.down_block_size, n, self.down_block_size)
+            for pack, view in zip(self.w2_list, self.w2.weight.unbind()):
+                pack.weight = view
+
+    def _aligned_block_size(self, name, k):
+        # K 维无法整分时沿用原始权重布局，由算子处理尾块。
+        block = getattr(self.fuse_moe_impl, name, None)
+        return block if block and k % block == 0 else None
 
     def _load_e_score_correction_bias(self, weights: Dict[str, torch.Tensor]):
         if self.e_score_correction_bias_name and self.e_score_correction_bias_name in weights:
@@ -411,11 +442,16 @@ class FusedMoeWeight(BaseWeightTpl):
         row_slice_func = self.row_slicer._slice_weight
         col_slice_func = self.col_slicer._slice_weight
         if w1_weight in weights:
-            self.quant_method.load_weight(row_slice_func(weights[w1_weight]), self.w1_list[local_expert_idx])
+            self._load_projection(row_slice_func(weights[w1_weight]), self.w1_list[local_expert_idx], self.up_block_size)
         if w3_weight in weights:
-            self.quant_method.load_weight(row_slice_func(weights[w3_weight]), self.w3_list[local_expert_idx])
+            self._load_projection(row_slice_func(weights[w3_weight]), self.w3_list[local_expert_idx], self.up_block_size)
         if w2_weight in weights:
-            self.quant_method.load_weight(col_slice_func(weights[w2_weight]), self.w2_list[local_expert_idx])
+            self._load_projection(col_slice_func(weights[w2_weight]), self.w2_list[local_expert_idx], self.down_block_size)
+
+    def _load_projection(self, weight, pack, block_size):
+        if block_size:
+            weight = weight.unflatten(-1, (-1, block_size)).transpose(0, 1)
+        self.quant_method.load_weight(weight, pack)
 
     def _load_expert_scale(
         self,

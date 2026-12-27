@@ -1,7 +1,6 @@
 import torch
 import time
 from typing import List
-from lightllm.common.basemodel.triton_kernel.mtp_utils import gen_b_req_mtp_start_loc
 from lightllm.server.router.model_infer.mode_backend.base_backend import ModeBackend
 from lightllm.server.router.model_infer.mode_backend.overlap_events import OverlapEventPack
 from lightllm.server.router.model_infer.infer_batch import InferReq
@@ -24,16 +23,6 @@ from lightllm.utils.envs_utils import get_env_start_args
 logger = init_logger(__name__)
 
 
-def _wait_for_post_handle(event_pack: OverlapEventPack, sync_event) -> None:
-    # MCCL 通信结束后才能唤醒下一轮广播，其他平台可先通知再等待。
-    if is_musa() or is_maca():
-        sync_event.synchronize()
-        event_pack.notify_forward_and_wait_post_handle()
-    else:
-        event_pack.notify_forward_and_wait_post_handle()
-        sync_event.synchronize()
-
-
 class ChunkedPrefillBackend(ModeBackend):
     def __init__(self) -> None:
         super().__init__()
@@ -42,6 +31,7 @@ class ChunkedPrefillBackend(ModeBackend):
         self.control_state_machine = ControlState()
 
         # 在 mtp 模式下切换绑定的prefill 和 decode 函数
+        self._sync_before_next_forward = is_musa() or is_maca()
         if get_env_start_args().mtp_mode is not None:
             self.prefill = self.prefill_mtp
             self.decode = self.decode_mtp
@@ -54,12 +44,7 @@ class ChunkedPrefillBackend(ModeBackend):
         return
 
     def init_spec_engine(self):
-        # 未压缩时每个请求占固定行数，预存起始行供各轮复用。
-        manager = self.model.req_manager
-        width = self.args.mtp_step + 1
-        self._mtp_start_rows = torch.arange(
-            0, manager.max_request_num * width, width, dtype=torch.int32, device=manager.target_device
-        )
+        self.sharded_verify = getattr(self.model, "sharded_verify", None)
         # 仅单机串行模式可在草稿执行期间提前处理验证结果。
         self._enable_maca_early_post = (
             not getattr(self, "support_overlap", True) and self.run_mode == "normal" and self.nnodes == 1
@@ -122,6 +107,16 @@ class ChunkedPrefillBackend(ModeBackend):
             self.logger.exception(str(e))
             raise e
 
+    def _finish_forward(self, event_pack: OverlapEventPack, sync_event):
+        # 下一个线程会在默认流上发起广播。部分后端在广播与推理流上的
+        # 模型集合通信重叠时可能发生死锁。
+        if self._sync_before_next_forward:
+            sync_event.synchronize()
+            event_pack.notify_forward_and_wait_post_handle()
+        else:
+            event_pack.notify_forward_and_wait_post_handle()
+            sync_event.synchronize()
+
     def prefill_normal(
         self,
         event_pack: OverlapEventPack,
@@ -153,7 +148,7 @@ class ChunkedPrefillBackend(ModeBackend):
         update_packs = self._pre_post_handle(run_reqs, is_chuncked_mode=not self.disable_chunked_prefill)
 
         # 第三阶段
-        _wait_for_post_handle(event_pack, sync_event)
+        self._finish_forward(event_pack, sync_event)
         self._post_handle(
             run_reqs=run_reqs,
             next_token_ids=next_token_ids_cpu,
@@ -191,7 +186,7 @@ class ChunkedPrefillBackend(ModeBackend):
         update_packs = self._pre_post_handle(run_reqs, is_chuncked_mode=False)
 
         # 第三阶段
-        _wait_for_post_handle(event_pack, sync_event)
+        self._finish_forward(event_pack, sync_event)
         self._post_handle(
             run_reqs=run_reqs,
             next_token_ids=next_token_ids_cpu,
@@ -247,7 +242,7 @@ class ChunkedPrefillBackend(ModeBackend):
         update_packs = self._pre_post_handle(run_reqs, is_chuncked_mode=not self.disable_chunked_prefill)
 
         # 第三阶段
-        _wait_for_post_handle(event_pack, sync_event)
+        self._finish_forward(event_pack, sync_event)
 
         self._post_handle(
             run_reqs=run_reqs,
@@ -328,24 +323,29 @@ class ChunkedPrefillBackend(ModeBackend):
                 plan=spec_plan,
             )
 
-            # 采样按真实行数判断，补齐后捕图的分片可能仍需汇总。
-            model_input.return_local_logits = len(run_reqs) in getattr(self.model, "local_logits_rows", ())
-            model_output = self.model.forward(model_input)
-            # 动态 MTP verify 可能只从原始物理 batch 中选择部分行参与 target forward。
-            # 等待异步回传的行选择掩码后，按相同掩码过滤 run_reqs，使请求列表的
-            # 长度和顺序与压缩后的 model_output.logits 保持一一对应，供后续采样使用。
-            if async_selected_row_mask_cpu is not None:
-                async_selected_row_mask_cpu.wait()
-                selected_rows = async_selected_row_mask_cpu.tensor.tolist()
-                run_reqs = [req for req, selected in zip(run_reqs, selected_rows) if selected]
-                b_req_mtp_start_loc = gen_b_req_mtp_start_loc(model_input.b_mtp_index, num_reqs=req_num)
+            verified = None
+            if self.sharded_verify is not None and self.decode_mask_func is None:
+                verified = self.sharded_verify(model_input, decode_reqs, run_reqs)
+            if verified is not None:
+                model_output, next_token_ids, next_token_logprobs = verified
             else:
-                b_req_mtp_start_loc = self._mtp_start_rows[:req_num]
-            model_output, next_token_ids, next_token_logprobs = self._sample_mtp_target(
-                model_output, run_reqs, model_input
-            )
+                model_input.return_local_logits = len(run_reqs) in getattr(self.model, "local_logits_rows", ())
+                model_output = self.model.forward(model_input)
+                # 动态 MTP verify 可能只从原始物理 batch 中选择部分行参与 target forward。
+                # 等待异步回传的行选择掩码后，按相同掩码过滤 run_reqs，使请求列表的
+                # 长度和顺序与压缩后的 model_output.logits 保持一一对应，供后续采样使用。
+                if async_selected_row_mask_cpu is not None:
+                    async_selected_row_mask_cpu.wait()
+                    selected_rows = async_selected_row_mask_cpu.tensor.tolist()
+                    run_reqs = [req for req, selected in zip(run_reqs, selected_rows) if selected]
+                model_output, next_token_ids, next_token_logprobs = self._sample_mtp_target(
+                    model_output, run_reqs, model_input
+                )
             next_token_ranks = self._get_next_token_ranks(model_output.logits, next_token_ids)
 
+            b_req_mtp_start_loc = self.model.req_manager.req_sampling_params_manager.get_mtp_start_loc(
+                model_input.b_mtp_index, req_num
+            )
             mtp_accept_len, accepted_index = mtp_utils.verify_mtp_tokens(
                 backend=self,
                 next_token_ids=next_token_ids,
@@ -415,7 +415,7 @@ class ChunkedPrefillBackend(ModeBackend):
 
         # 第三阶段
         if post_group is None:
-            _wait_for_post_handle(event_pack, sync_event)
+            self._finish_forward(event_pack, sync_event)
         else:
             event_pack.notify_forward_and_wait_post_handle()
 

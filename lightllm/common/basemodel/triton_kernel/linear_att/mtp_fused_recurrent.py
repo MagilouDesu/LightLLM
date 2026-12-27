@@ -37,6 +37,24 @@ def _mtp_run(q):
     return int(q.shape[1])
 
 
+def _corex_prepared(k: int, v: int, input_dtype: torch.dtype, state_dtype: torch.dtype) -> bool:
+    return k == v == 128 and input_dtype == torch.bfloat16 and state_dtype == torch.float32
+
+
+def corex_ssm_delta_shape(
+    steps: int, input_dtype: torch.dtype, state_dtype: torch.dtype, state_shape: tuple[int, int, int]
+) -> Optional[tuple[int, int, int]]:
+    """每个 V 头按候选保存 V 残差、衰减及每 16 列一份的 K 向量。"""
+    heads, k, v = state_shape
+    if steps != 3 or not _corex_prepared(k, v, input_dtype, state_dtype):
+        return None
+    return heads, steps, _corex_delta_width(k, v)
+
+
+def _corex_delta_width(k: int, v: int) -> int:
+    return v + k + (v // 16) * k
+
+
 def compact_state_fits(k_dim: int, v_dim: int, group: int) -> bool:
     # 每头有 K×V 个元素。组首头依次存 V 更新量、本轮 K 和衰减、上轮 K 和衰减。
     # 每组衰减占用至多 K 个元素，最后一段只写实际头数。
@@ -279,6 +297,47 @@ def _maca_compact_verify(
 
 
 @triton.jit
+def _qk_offsets(k, K: tl.constexpr, PACK_QK: tl.constexpr):
+    # 每个 warp 在 128×64 的状态矩阵中每隔 4 行处理一行。
+    # 将对应的 Q、K 值连续存放，便于 CoreX 使用向量化加载。
+    if PACK_QK:
+        return (k % 4) * (K // 4) + k // 4
+    return k
+
+
+@triton.jit
+def _prepare_mtp_inputs(
+    q, k, a, b, A_log, dt_bias, q_norm, k_norm, decay, beta,
+    stride_q: tl.constexpr, stride_k: tl.constexpr, stride_a: tl.constexpr, stride_b: tl.constexpr,
+    H: tl.constexpr, HV: tl.constexpr, K: tl.constexpr, scale: tl.constexpr, BLOCK_GROUP: tl.constexpr,
+    PACK_QK: tl.constexpr = False,
+):
+    token, head = tl.program_id(0), tl.program_id(1)
+    lane_k = tl.arange(0, K)
+    col = head * K + lane_k
+    query = tl.load(q + token * stride_q + col).to(tl.float32)
+    key = tl.load(k + token * stride_k + col).to(tl.float32)
+    query = (query / tl.sqrt(tl.sum(query * query, 0) + 1e-6)) * scale
+    key = key / tl.sqrt(tl.sum(key * key, 0) + 1e-6)
+    out = (token * H + head) * K + _qk_offsets(lane_k, K, PACK_QK)
+    tl.store(q_norm + out, query)
+    tl.store(k_norm + out, key)
+
+    group: tl.constexpr = HV // H
+    lane = tl.arange(0, BLOCK_GROUP)
+    v_head = head * group + lane
+    valid = lane < group
+    alpha = tl.load(a + token * stride_a + v_head, valid, other=0).to(tl.float32)
+    raw_beta = tl.load(b + token * stride_b + v_head, valid, other=0).to(tl.float32)
+    log_rate = tl.load(A_log + v_head, valid, other=0).to(tl.float32)
+    bias = tl.load(dt_bias + v_head, valid, other=0).to(tl.float32)
+    x = alpha + bias
+    softplus = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
+    tl.store(decay + token * HV + v_head, tl.exp(-tl.exp(log_rate) * softplus), valid)
+    tl.store(beta + token * HV + v_head, tl.sigmoid(raw_beta), valid)
+
+
+@triton.jit
 def _fused_recurrent_gated_delta_rule_fwd_cuda_kernel(
     q,
     k,
@@ -311,13 +370,16 @@ def _fused_recurrent_gated_delta_rule_fwd_cuda_kernel(
     stride_final_state_token: tl.constexpr,
     stride_state_hv: tl.constexpr,
     stride_indices_seq: tl.constexpr,
-    stride_accepted: tl.constexpr,
-    stride_cu: tl.constexpr,
     stride_write_indices_seq: tl.constexpr,
     SOFTPLUS_BETA: tl.constexpr,
     SOFTPLUS_THRESHOLD: tl.constexpr,
+    stride_accepted: tl.constexpr,
+    stride_cu: tl.constexpr,
+    corex_deltas,
     PREPARED: tl.constexpr = False,
-    COMPACT: tl.constexpr = False,
+    MACA_COMPACT: tl.constexpr = False,
+    FIXED_SIZE: tl.constexpr = 0,
+    PACK_QK: tl.constexpr = False,
 ):
     i_v = tl.program_id(0)
     if PREPARED:
@@ -325,20 +387,21 @@ def _fused_recurrent_gated_delta_rule_fwd_cuda_kernel(
     else:
         i_n, i_hv = tl.program_id(1), tl.program_id(2)
     i_h = i_hv // (HV // H)
-    bos, eos = (
-        tl.load(cu_seqlens + i_n * stride_cu).to(tl.int64),
-        tl.load(cu_seqlens + (i_n + 1) * stride_cu).to(tl.int64),
-    )
-    T = eos - bos
-
-    if T == 0:
-        return
+    if FIXED_SIZE:
+        bos = i_n.to(tl.int64) * FIXED_SIZE
+        T = FIXED_SIZE
+    else:
+        bos = tl.load(cu_seqlens + i_n * stride_cu).to(tl.int64)
+        T = tl.load(cu_seqlens + (i_n + 1) * stride_cu).to(tl.int64) - bos
+        if T == 0:
+            return
 
     o_k = tl.arange(0, BK)
     o_v = i_v * BV + tl.arange(0, BV)
 
-    p_q = q + bos * stride_q_tok + i_h * K + o_k
-    p_k = k + bos * stride_k_tok + i_h * K + o_k
+    qk = i_h * K + _qk_offsets(o_k, K, PACK_QK)
+    p_q = q + bos * stride_q_tok + qk
+    p_k = k + bos * stride_k_tok + qk
     p_v = v + bos * stride_v_tok + i_hv * V + o_v
     if not PREPARED:
         b_A_log = tl.load(A_log + i_hv).to(tl.float32)
@@ -353,24 +416,49 @@ def _fused_recurrent_gated_delta_rule_fwd_cuda_kernel(
     mask_h = mask_k[:, None] & mask_v[None, :]
 
     b_h = tl.zeros([BK, BV], dtype=tl.float32)
-    i_t = tl.load(num_accepted_tokens + i_n * stride_accepted).to(tl.int64) - 1
-    read_offset = 0 if COMPACT else i_t
-    initial_slot = tl.load(ssm_state_indices + i_n * stride_indices_seq + read_offset).to(tl.int64)
-    p_h0 = h0 + initial_slot * stride_init_state_token
-    p_h0 = p_h0 + i_hv * stride_state_hv + o_k[:, None] * V + o_v[None, :]
-    b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
+    accepted = tl.load(num_accepted_tokens + i_n * stride_accepted).to(tl.int64) - 1
+    offset = 0 if (corex_deltas is not None or MACA_COMPACT) else accepted
+    initial_slot = tl.load(ssm_state_indices + i_n * stride_indices_seq + offset).to(tl.int64)
+    if FIXED_SIZE:
+        # 分别递增行指针和列指针。若合并为一个整数偏移量，
+        # CoreX 编译器就无法生成整块写入指令。
+        lane = tl.arange(0, BK * BV)
+        row, col = lane // BV * V, lane % BV
+    else:
+        row, col = o_k[:, None] * V, tl.arange(0, BV)[None, :]
+    p_h0 = h0 + initial_slot * stride_init_state_token + i_hv * stride_state_hv + row + col + i_v * BV
+    if FIXED_SIZE:
+        b_h += tl.reshape(tl.load(p_h0), (BK, BV)).to(tl.float32)
+    else:
+        b_h += tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
 
-    if COMPACT:
+    if MACA_COMPACT:
         # 按原 FP32 衰减和乘加顺序重放已接受的增量。
-        group: tl.constexpr = HV // H
-        for j in range(1, i_t + 1):
+        head_group: tl.constexpr = HV // H
+        for j in range(1, accepted + 1):
             slot = tl.load(ssm_state_indices + i_n * stride_indices_seq + j).to(tl.int64)
             prev = h0 + slot * stride_init_state_token
-            shared = prev + i_h * group * stride_state_hv + V + 2 * K
+            shared = prev + i_h * head_group * stride_state_hv + V + 2 * K
             old_k = tl.load(shared + o_k)
-            old_g = tl.load(shared + K + i_hv % group)
+            old_g = tl.load(shared + K + i_hv % head_group)
             old_v = tl.load(prev + i_hv * stride_state_hv + o_v, mask=mask_v, other=0.0)
             b_h *= old_g
+            b_h = tl.fma(old_k[:, None], old_v[None, :], b_h)
+    elif corex_deltas is not None:
+        # 首槽保存处理必选 token 后的完整状态。三个候选各保存一次秩一更新，
+        # 每次更新包含 V 残差、一行衰减因子和每 16 列对应的一个 K 向量。
+        # 每个线程块只读写自己的副本，即使不同次图回放的 BV 发生变化，
+        # 也不会跨线程块读写。
+        GROUPS: tl.constexpr = BV // 16
+        STEP: tl.constexpr = V + K + (V // 16) * K
+        group = i_v * GROUPS
+        delta = corex_deltas + (initial_slot * HV + i_hv) * (FIXED_SIZE - 1) * STEP
+        for prev in range(0, accepted):
+            p = delta + prev * STEP
+            b_h *= tl.load(p + V + group)
+            old_k = tl.load(p + V + K + group * K + o_k)
+            old_v = tl.load(p + o_v)
+            # 先对衰减结果舍入，再融合外积和加法。
             b_h = tl.fma(old_k[:, None], old_v[None, :], b_h)
 
     for i_t in range(0, T):
@@ -379,7 +467,8 @@ def _fused_recurrent_gated_delta_rule_fwd_cuda_kernel(
         b_v = tl.load(p_v, mask=mask_v, other=0).to(tl.float32)
 
         if PREPARED:
-            b_h *= tl.load(p_a_raw)
+            decay = tl.load(p_a_raw)
+            b_h *= decay
             b_beta = tl.load(p_b_raw)
         else:
             b_q = b_q / tl.sqrt(tl.sum(b_q * b_q) + 1e-6)
@@ -402,18 +491,26 @@ def _fused_recurrent_gated_delta_rule_fwd_cuda_kernel(
         b_o = tl.sum(b_h * b_q[:, None], 0)
         tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
 
-        write_idx = tl.load(ssm_state_write_indices + i_n * stride_write_indices_seq + i_t).to(tl.int64)
-        p_ht = ht + write_idx * stride_final_state_token
-        p_ht = p_ht + i_hv * stride_state_hv + o_k[:, None] * V + o_v[None, :]
-        if COMPACT:
+        if corex_deltas is not None:
             if i_t == 0:
-                tl.store(p_ht, b_h, mask=mask_h)
+                tl.store(p_h0, tl.reshape(b_h, (BK * BV,)))
             else:
-                tl.store(ht + write_idx * stride_final_state_token + i_hv * stride_state_hv + o_v, b_v, mask=mask_v)
+                p = delta + (i_t - 1) * STEP
+                for j in tl.static_range(GROUPS):
+                    tl.store(p + V + K + (group + j) * K + o_k, b_k)
+                    tl.store(p + V + group + j, decay)
+                tl.store(p + o_v, b_v)
         else:
-            tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
-        # Match the dtype of the persistent per-token state before continuing.
-        b_h = b_h.to(p_ht.dtype.element_ty).to(tl.float32)
+            write_idx = tl.load(ssm_state_write_indices + i_n * stride_write_indices_seq + i_t).to(tl.int64)
+            p_ht = ht + write_idx * stride_final_state_token + i_hv * stride_state_hv + row + col + i_v * BV
+            if MACA_COMPACT and i_t > 0:
+                tl.store(ht + write_idx * stride_final_state_token + i_hv * stride_state_hv + o_v, b_v, mask=mask_v)
+            elif FIXED_SIZE:
+                tl.store(p_ht, tl.reshape(b_h, (BK * BV,)))
+            else:
+                tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
+            # 继续处理下一个 token 前，先按持久化状态的数据类型对当前状态舍入。
+            b_h = b_h.to(p_ht.dtype.element_ty).to(tl.float32)
 
         p_q += stride_q_tok
         p_k += stride_k_tok
@@ -441,49 +538,56 @@ def mtp_fused_recurrent_gated_delta_rule(
     dt_bias: torch.Tensor,
     a_raw: torch.Tensor,
     b_raw: torch.Tensor,
-    final_state: Optional[torch.Tensor] = None,
+    final_state: torch.Tensor | None = None,
     run_config=None,
+    fixed_mtp_size: int = 0,
     compact_state: bool = False,
     contiguous_slots: bool = False,
     delta_state: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Fused recurrent gated delta rule with fused gating (GDN layer).
+    """在 GDN 层融合门控计算与递归门控 Delta 规则。
 
-    Directly launches the triton kernel — no ``torch.autograd.Function``.
+    直接启动 Triton 内核，无需通过 ``torch.autograd.Function``。
 
-    Args:
-        q:  ``[1, T, H, K]`` queries.
-        k:  ``[1, T, H, K]`` keys.
-        v:  ``[1, T, HV, V]`` values (GVA when HV > H).
-        initial_state: ``[slots, HV, K, V]`` initial SSM state.
-        cu_seqlens: ``[N+1]`` int32/int64 cumulative sequence lengths for the
-            varlen (MTP verify) path. Offsets are promoted to int64 in-kernel.
-        ssm_state_indices: NPU uses ``[N]`` accepted-state slot indices; CUDA
-            uses ``[N, S+1]`` state slot indices.
-        ssm_state_write_indices: ``[N, S+1]`` int32 write slot indices.
-        num_accepted_tokens: ``[N]`` int32.  The read offset for each
-            sequence is ``num_accepted_tokens[i] - 1``.
-        A_log: ``[HV]`` per-head log decay.
-        dt_bias: ``[HV]`` per-head dt bias.
-        a_raw: ``[T, HV]`` raw alpha.
-        b_raw: ``[T, HV]`` raw beta.
-        contiguous_slots: 同一请求的状态槽连续排列。
-        delta_state: 可选的 C500 FP32 增量区。使用逻辑槽号，完整状态每请求只占一行。
-        compact_state: MetaX 固定步数验证。首槽存完整状态，其余槽存增量，同一请求跨轮沿用该布局。
+    参数
+        q  形状为 ``[1, T, H, K]`` 的查询向量。
+        k  形状为 ``[1, T, H, K]`` 的键向量。
+        v  形状为 ``[1, T, HV, V]`` 的值向量，HV > H 时使用 GVA。
+        initial_state  形状为 ``[slots, HV, K, V]`` 的初始 SSM 状态。
+        cu_seqlens  MTP 变长验证使用的累计序列长度，形状为 ``[N+1]``，
+            类型为 int32 或 int64。内核中统一将偏移量提升为 int64。
+        ssm_state_indices  NPU 使用形状为 ``[N]`` 的已接受状态槽位索引，
+            CoreX 独立增量直接使用 ``[N]`` 请求号，其余 GPU 路径使用 ``[N, S+1]`` 逻辑槽位表。
+        ssm_state_write_indices  写入槽位索引，CoreX 独立增量复用读取请求号。
+        num_accepted_tokens  形状为 ``[N]`` 的 int32 已接受 token 数。
+            每条序列的读取偏移为 ``num_accepted_tokens[i] - 1``。
+        A_log  每个头的对数衰减参数，形状为 ``[HV]``。
+        dt_bias  每个头的 dt 偏置，形状为 ``[HV]``。
+        a_raw  原始 alpha，形状为 ``[T, HV]``。
+        b_raw  原始 beta，形状为 ``[T, HV]``。
+        fixed_mtp_size  固定验证宽度，变长验证时为 0。
+        compact_state  MetaX 定宽验证采用紧凑状态。
+        contiguous_slots  同一请求的逻辑槽位连续排列。
+        delta_state  独立增量区。CoreX 按请求寻址，MetaX 按候选寻址。
+            共享该缓存的所有解码调用必须使用相同的布局。
 
-    Returns:
-        ``(o, final_state)`` where ``o`` is ``[1, T, HV, V]`` and
-        ``final_state`` is ``[N, HV, K, V]``.
+    返回值
+        ``(o, final_state)``，其中 ``o`` 的形状为 ``[1, T, HV, V]``，
+        ``final_state`` 的形状为 ``[N, HV, K, V]``。
     """
     if compact_state:
         assert final_state is None or initial_state is final_state
-    # 省略 final_state 时，显式传入原地更新的状态，供自动调优在预热时备份和恢复。
-    return _mtp_fused_recurrent(
+    # CoreX 紧凑布局要求固定的内核启动配置。自动调优只会复制 final_state，
+    # 导致它无法与 initial_state 共享存储。
+    launch = _mtp_fused_recurrent.fn if delta_state is not None and is_corex() else _mtp_fused_recurrent
+    return launch(
         q=q, k=k, v=v, initial_state=initial_state, cu_seqlens=cu_seqlens,
         ssm_state_indices=ssm_state_indices, ssm_state_write_indices=ssm_state_write_indices,
         num_accepted_tokens=num_accepted_tokens, A_log=A_log, dt_bias=dt_bias, a_raw=a_raw, b_raw=b_raw,
         final_state=initial_state if final_state is None else final_state,
-        run_config=run_config, compact_state=compact_state, contiguous_slots=contiguous_slots, delta_state=delta_state,
+        fixed_mtp_size=fixed_mtp_size,
+        compact_state=compact_state, contiguous_slots=contiguous_slots, delta_state=delta_state,
+        run_config=run_config,
     )
 
 
@@ -508,10 +612,11 @@ def _mtp_fused_recurrent(
     a_raw: torch.Tensor,
     b_raw: torch.Tensor,
     final_state: torch.Tensor,
-    run_config=None,
+    fixed_mtp_size: int,
     compact_state: bool = False,
     contiguous_slots: bool = False,
     delta_state: Optional[torch.Tensor] = None,
+    run_config=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     scale = k.shape[-1] ** -0.5
 
@@ -526,10 +631,17 @@ def _mtp_fused_recurrent(
     b_raw, stride_b_tok = _ensure_gate_token_strided(b_raw)
     BK = triton.next_power_of_2(K)
     assert K == BK, f"K={K} must be a power of 2"
-    use_maca = is_maca()
+    # 每个头有 8 个 V 分块，提前计算可以避免各块重复执行 Q、K 归一化和门控计算。
+    # CoreX 上保留原有的归约布局和 FP32 状态。
+    corex, maca = is_corex(), is_maca()
+    is_npu = q.device.type == "npu"
+    # 预处理内核按实际的 Q/V 头比例分组。定宽路径整块读写状态，要求 K/V 维与分块对齐。
+    prepared = maca or (corex and _corex_prepared(K, V, q.dtype, initial_state.dtype))
+    fixed_size = fixed_mtp_size if corex and prepared and run_config is None else 0
+    corex_compact = corex and delta_state is not None
     compact_width = 0
     if compact_state:
-        assert use_maca and HV % H == 0
+        assert maca and HV % H == 0
         # 调优会克隆 final_state，准备和回放须共用同一份状态。
         initial_state = final_state
         assert initial_state.is_contiguous() and initial_state.shape[1:] == (HV, K, V)
@@ -538,18 +650,27 @@ def _mtp_fused_recurrent(
         compact_width = ssm_state_indices.shape[1]
         assert compact_width > 1 and q.shape[1] == N * compact_width
     if delta_state is not None:
+        assert delta_state.is_contiguous() and delta_state.dtype == torch.float32 and delta_state.device == q.device
+    if corex_compact:
+        assert fixed_size == 4 and q.shape[1] == N * fixed_size
+        assert initial_state is final_state and ssm_state_indices is ssm_state_write_indices
+        assert ssm_state_indices.shape == (N,)
+        assert delta_state.shape == (initial_state.shape[0], HV, fixed_size - 1, _corex_delta_width(K, V))
+    elif delta_state is not None:
         assert compact_state and contiguous_slots
         delta_shape = packed_ssm_delta_shape(compact_width, initial_state.dtype, H, initial_state.shape[1:])
         assert delta_shape is not None
         assert delta_state.shape == (initial_state.shape[0] * (compact_width - 1), *delta_shape)
-        assert delta_state.is_contiguous() and delta_state.dtype == torch.float32 and delta_state.device == q.device
     elif compact_state:
         assert initial_state.dtype == torch.float32 and compact_state_fits(K, V, HV // H)
-    if q.device.type == "npu":
+    if fixed_size:
+        # 沿用宽度为 16 的单 warp 内核在 K 维上的四路归约顺序。
+        BV, num_warps, num_stages = (64, 4, 1) if N >= 4 else (16, 1, 1)
+    elif is_npu:
         BV = min(triton.next_power_of_2(V), 64)
         num_warps = 4
         num_stages = 1
-    elif use_maca:
+    elif maca:
         if run_config is None:
             BV = min(triton.next_power_of_2(V), 32)
             num_warps = 1
@@ -559,32 +680,40 @@ def _mtp_fused_recurrent(
             num_warps = int(run_config["num_warps"])
             num_stages = int(run_config["num_stages"])
     else:
-        BV = min(triton.next_power_of_2(V), 16 if is_corex() else 8)
+        BV = min(triton.next_power_of_2(V), 16 if corex else 8)
         if run_config is None:
             num_warps = 1
-            num_stages = 1 if is_corex() else 3
+            num_stages = 1 if corex else 3
         else:
             num_warps = int(run_config["num_warps"])
             num_stages = int(run_config["num_stages"])
     NV = triton.cdiv(V, BV)
 
+    pack_qk = corex_compact and BV == 64
     o = q.new_empty(v.shape)
-    if use_maca:
+    if prepared:
         # 同组的 V 头复用归一化后的 Q/K，各 V 分块复用预计算的门控值。
         tokens = q.shape[1]
         q_norm = torch.empty(q.shape, device=q.device, dtype=torch.float32)
         k_norm = torch.empty_like(q_norm)
         decay = torch.empty((tokens, HV), device=q.device, dtype=torch.float32)
         beta = torch.empty_like(decay)
-        _prepare_maca_mtp_inputs[(tokens, H)](
-            q, k, a_raw, b_raw, A_log, dt_bias, q_norm, k_norm, decay, beta, initial_state, ssm_state_indices, delta_state,
-            stride_q_tok, stride_k_tok, stride_a_tok, stride_b_tok, H, HV, K, V, scale,
-            BLOCK_GROUP=triton.next_power_of_2(HV // H), COMPACT_WIDTH=compact_width, num_warps=1,
-        )
+        if maca:
+            _prepare_maca_mtp_inputs[(tokens, H)](
+                q, k, a_raw, b_raw, A_log, dt_bias, q_norm, k_norm, decay, beta, initial_state, ssm_state_indices, delta_state,
+                stride_q_tok, stride_k_tok, stride_a_tok, stride_b_tok, H, HV, K, V, scale,
+                BLOCK_GROUP=triton.next_power_of_2(HV // H), COMPACT_WIDTH=compact_width, num_warps=1,
+            )
+        else:
+            _prepare_mtp_inputs[(tokens, H)](
+                q, k, a_raw, b_raw, A_log, dt_bias, q_norm, k_norm, decay, beta,
+                stride_q_tok, stride_k_tok, stride_a_tok, stride_b_tok, H, HV, K, scale,
+                BLOCK_GROUP=triton.next_power_of_2(HV // H), PACK_QK=pack_qk, num_warps=1,
+            )
         q, k, a_raw, b_raw = q_norm, k_norm, decay, beta
         stride_q_tok, stride_k_tok, stride_a_tok, stride_b_tok = H * K, H * K, HV, HV
-        # 独立增量槽只能由该内核读写。原布局的 V 尾块仍走通用内核。
-        if delta_state is not None or (0 < compact_width <= 8 and contiguous_slots and V % BV == 0):
+        # MetaX 独立增量和完整分块使用专用内核，V 尾块仍可走通用内核。
+        if maca and (delta_state is not None or (0 < compact_width <= 8 and contiguous_slots and V % BV == 0)):
             _maca_compact_verify[(NV, HV, N)](
                 q, k, v, o, initial_state, ssm_state_indices, num_accepted_tokens, a_raw, b_raw, delta_state,
                 H, HV, K, V, BV, stride_v_tok, compact_width, num_accepted_tokens.stride(0),
@@ -597,7 +726,12 @@ def _mtp_fused_recurrent(
     stride_o_tok = o.stride(1)
     stride_state_hv = K * V
 
-    assert ssm_state_write_indices.stride(-1) == 1, "2D ssm_state_write_indices must have contiguous rows"
+    # 一维请求号按实际步长寻址，只有二维槽位表需要行内连续。
+    if not corex_compact:
+        assert ssm_state_write_indices.ndim == 2 and ssm_state_write_indices.stride(1) == 1
+        if not is_npu:
+            assert ssm_state_indices.ndim == 2 and ssm_state_indices.stride(1) == 1
+    stride_write_indices_seq = ssm_state_write_indices.stride(0)
 
     common_args = dict(
         q=q,
@@ -628,11 +762,11 @@ def _mtp_fused_recurrent(
         stride_init_state_token=stride_init_state_token,
         stride_final_state_token=stride_final_state_token,
         stride_state_hv=stride_state_hv,
-        stride_write_indices_seq=ssm_state_write_indices.stride(0),
+        stride_write_indices_seq=stride_write_indices_seq,
         SOFTPLUS_BETA=1.0,
         SOFTPLUS_THRESHOLD=20.0,
     )
-    if q.device.type == "npu":
+    if is_npu:
         tokens_per_seq = ssm_state_write_indices.shape[1]
         grid = (NV, N, HV)
         _fused_recurrent_gated_delta_rule_fwd_npu_kernel[grid](
@@ -644,17 +778,20 @@ def _mtp_fused_recurrent(
             multibuffer=False,
         )
     else:
-        assert ssm_state_indices.stride(-1) == 1, "2D ssm_state_indices must have contiguous rows"
-        grid = (NV, HV, N) if use_maca else (NV, N, HV)
+        stride_indices_seq = ssm_state_indices.stride(0)
+        grid = (NV, HV, N) if prepared else (NV, N, HV)
         kernel_kwargs = dict(
             **common_args,
             ssm_state_indices=ssm_state_indices,
             num_accepted_tokens=num_accepted_tokens,
+            stride_indices_seq=stride_indices_seq,
             stride_accepted=num_accepted_tokens.stride(0),
             stride_cu=cu_seqlens.stride(0),
-            stride_indices_seq=ssm_state_indices.stride(0),
-            PREPARED=use_maca,
-            COMPACT=compact_state,
+            corex_deltas=delta_state,
+            MACA_COMPACT=compact_state,
+            PREPARED=prepared,
+            FIXED_SIZE=fixed_size,
+            PACK_QK=pack_qk,
             num_warps=num_warps,
             num_stages=num_stages,
         )

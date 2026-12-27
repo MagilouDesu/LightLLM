@@ -9,7 +9,7 @@ from typing import List, Tuple, Callable, Optional
 from transformers.configuration_utils import PretrainedConfig
 from lightllm.platform import get_backend
 from lightllm.utils.infer_utils import set_random_seed
-from lightllm.utils.device_utils import is_maca
+from lightllm.utils.device_utils import is_corex, is_maca
 from lightllm.utils.log_utils import init_logger
 from lightllm.models import get_draft_model_class, get_model
 from lightllm.server.router.model_infer.infer_batch import InferReq, InferReqUpdatePack
@@ -151,6 +151,9 @@ class ModeBackend:
             "expert_dtype": kvargs.get("expert_dtype", None),
             "run_mode": self.run_mode,
         }
+        # 主进程在模型捕获计算图前准备路由采集，草稿模型不分配采集缓冲区。
+        if self.is_master_in_dp:
+            model_kvargs["moe_route_info_manager"] = MoeRouteInfoManager.get_instance()
         self.model, self.is_multimodal = get_model(model_cfg, model_kvargs)
         self.model: TpPartBaseModel = self.model  # for easy typing
         set_random_seed(2147483647)
@@ -215,8 +218,15 @@ class ModeBackend:
             )
 
         # 用于协同读取 ShmObjsIOBuffer 中的请求信息的通信tensor和通信组对象。
-        self.node_broadcast_tensor = torch.tensor([0], dtype=torch.int32, device=device, requires_grad=False)
         self.node_nccl_group = create_new_group_for_current_node(self.backend_runtime.dist_backend)
+        # 在 CoreX 上，下一轮前向线程发起的 GPU 广播可能与尚未完成的 TP 集合通信发生死锁。
+        # 单机普通模式下用 Gloo 在 CPU 上广播该标志位，无需等待上一轮模型计算流执行完毕。
+        self.node_broadcast_group = self.node_nccl_group
+        broadcast_device = device
+        if is_corex() and self.run_mode == "normal" and self.args.nnodes == 1 and self.node_world_size > 1:
+            self.node_broadcast_group = create_new_group_for_current_node("gloo")
+            broadcast_device = "cpu"
+        self.node_broadcast_tensor = torch.zeros(1, dtype=torch.int32, device=broadcast_device)
         # 沐曦 PD 上各卡空闲 token 取最小值。非该路径保持 None，调度时直接用本卡数值。
         self._maca_can_alloc_tensor = None
         self._maca_pd_inflight_tensor = None
@@ -255,16 +265,10 @@ class ModeBackend:
 
         # 同一 DP 组内只需主 rank 初始化真实的 capture buffer 并执行后续相关操作；
         # 非主 rank 不需要分配 buffer，避免重复占用内存。
-        if self.is_master_in_dp:
-            kv_cache_size = self.model.mem_manager.size + 1
-            if self.args.enable_prompt_logprobs:
-                mgr = PromptLogprobsCaptureManager.get_instance()
-                if mgr is not None:
-                    mgr.init_capture_buffer(kv_cache_size=kv_cache_size)
-            if self.args.enable_return_routed_experts:
-                mgr = MoeRouteInfoManager.get_instance()
-                if mgr is not None:
-                    mgr.init_capture_buffer(kv_cache_size=kv_cache_size)
+        if self.is_master_in_dp and self.args.enable_prompt_logprobs:
+            mgr = PromptLogprobsCaptureManager.get_instance()
+            if mgr is not None:
+                mgr.init_capture_buffer(kv_cache_size=self.model.mem_manager.size + 1)
 
         self.init_custom()
 
@@ -278,6 +282,12 @@ class ModeBackend:
         if self.args.mtp_mode is not None:
             self.init_mtp_draft_model(model_kvargs)
             self.init_spec_engine()
+
+        # 主模型和草稿模型共享请求槽位，等两者都完成初始化后再分配前缀快照。
+        if self.use_dynamic_prompt_cache and self.is_linear_att_mixed_model:
+            for history in self.model.req_manager.prefix_histories:
+                self.linear_att_cache_manager.register_history(history)
+                self.model.mem_manager.linear_att_big_page_buffers.register_history(history)
 
         if self.args.enable_cpu_cache:
             self.multi_level_cache_module = MultiLevelKvCacheModule(self)
@@ -531,33 +541,19 @@ class ModeBackend:
         all_reduce(tensor, op=dist.ReduceOp.MIN, group=self.node_nccl_group, async_op=False)
         return tensor.item()
 
-    def _try_read_new_reqs_normal(self):
+    def _buffer_ready(self, buffer):
         if self.is_master_in_node:
-            if self.shm_reqs_io_buffer.is_ready():
-                self.node_broadcast_tensor.fill_(1)
-            else:
-                self.node_broadcast_tensor.fill_(0)
+            self.node_broadcast_tensor.fill_(buffer.is_ready())
+        src = self.args.node_rank * self.node_world_size
+        broadcast(self.node_broadcast_tensor, src=src, group=self.node_broadcast_group, async_op=False)
+        return self.node_broadcast_tensor.item()
 
-        src_rank_id = self.args.node_rank * self.node_world_size
-        broadcast(self.node_broadcast_tensor, src=src_rank_id, group=self.node_nccl_group, async_op=False)
-        new_buffer_is_ready = self.node_broadcast_tensor.detach().item()
-        if new_buffer_is_ready:
+    def _try_read_new_reqs_normal(self):
+        if self._buffer_ready(self.shm_reqs_io_buffer):
             self._read_reqs_buffer_and_init_reqs()
 
-        # pd mode 从 shm_pd_trans_io_buffer 读取分块传输的完成进度。
-        if self.is_pd_mode:
-            if self.is_master_in_node:
-                if self.shm_pd_trans_io_buffer.is_ready():
-                    self.node_broadcast_tensor.fill_(1)
-                else:
-                    self.node_broadcast_tensor.fill_(0)
-
-            src_rank_id = self.args.node_rank * self.node_world_size
-            broadcast(self.node_broadcast_tensor, src=src_rank_id, group=self.node_nccl_group, async_op=False)
-            new_buffer_is_ready = self.node_broadcast_tensor.detach().item()
-            if new_buffer_is_ready:
-                self._read_pd_trans_io_buffer_and_update_req_status()
-        return
+        if self.is_pd_mode and self._buffer_ready(self.shm_pd_trans_io_buffer):
+            self._read_pd_trans_io_buffer_and_update_req_status()
 
     def _try_read_new_reqs_multinode_tp(self):
         """
@@ -800,10 +796,14 @@ class ModeBackend:
                 token_num = req_obj.prefill_need_token_num(is_chuncked_prefill=not self.disable_chunked_prefill)
                 if prefill_tokens + token_num > self.batch_max_tokens:
                     continue
-                if token_num <= can_alloc_token_num:
+                # 批次上限按实际查询长度计算，KV 容量只扣除新增的整页。
+                page = req_obj.page_size
+                cached = req_obj.cur_kv_len
+                slots = ((cached + token_num - 1) // page - (cached - 1) // page) * page
+                if slots <= can_alloc_token_num:
                     prefill_tokens += token_num
                     prefill_reqs.append(req_obj)
-                    can_alloc_token_num -= token_num
+                    can_alloc_token_num -= slots
                 else:
                     if wait_pause_count < pause_max_req_num:
                         req_obj.wait_pause = True
@@ -960,7 +960,7 @@ class ModeBackend:
         b_mtp_index: torch.Tensor,
         run_reqs: List[InferReq],
         is_prefill: bool,
-        b_prefill_has_output_cpu: torch.Tensor = None,
+        b_prefill_has_output_cpu: Optional[List[bool]] = None,
         mask_func: Optional[Callable] = None,
     ):
 
@@ -1003,6 +1003,15 @@ class ModeBackend:
             next_token_logprobs,
             next_token_ranks,
         )
+        if is_prefill and self.args.mtp_mode in ("eagle_with_att", "eagle3") and not all(b_prefill_has_output_cpu):
+            # EAGLE 左移输入时，中间块末尾应接下一块的首个真实 token。
+            # 仅替换草稿模型的输入，末块仍使用主模型采样结果。
+            tails = [
+                0 if has_out else req.get_input_token_ids()[req.get_chuncked_input_token_len()]
+                for req, has_out in zip(run_reqs, b_prefill_has_output_cpu)
+            ]
+            prompt_ids = g_pin_mem_manager.gen_from_list("eagle_prompt_tail", tails, next_token_ids.dtype)
+            next_token_ids = torch.where(b_has_out, next_token_ids, prompt_ids.to(logits.device, non_blocking=True))
         return next_token_ids, next_token_ids_cpu, next_token_logprobs_cpu, next_token_ranks_cpu
 
     def _dp_all_gather_prefill_and_decode_req_num(

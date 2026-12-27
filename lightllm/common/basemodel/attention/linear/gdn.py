@@ -1,11 +1,12 @@
 import dataclasses
+from functools import lru_cache
 import torch
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Optional
 from ..base_att import BaseAttBackend, BasePrefillAttState, BaseDecodeAttState, AttControl
 from lightllm.utils.envs_utils import get_env_start_args
-from lightllm.utils.device_utils import is_maca
-from lightllm.common.basemodel.triton_kernel.linear_att.causal_conv1d import _conv_state_feat_last, causal_conv1d_fn
+from lightllm.utils.device_utils import is_corex, is_maca
+from lightllm.common.basemodel.triton_kernel.linear_att.causal_conv1d import causal_conv1d_fn
 from lightllm.common.basemodel.triton_kernel.linear_att.fused_gdn_gating import fused_gdn_gating
 from lightllm.common.basemodel.triton_kernel.linear_att.gdn_decode_pack import conv_pack_gdn_decode_inputs
 from lightllm.common.basemodel.triton_kernel.linear_att.mtp_fused_recurrent import (
@@ -52,12 +53,13 @@ class LinearAttBackend(BaseAttBackend, ABC):
         self.activation = network_config["hidden_act"]
 
         # Tensor parallelism dimensions
-        self.tp_qkvz_dim = (self.key_dim * 2 + self.value_dim * 2) // tp_world_size
-        self.tp_ba_dim = (self.num_v_heads * 2) // tp_world_size
         self.tp_num_k_heads = self.num_k_heads // tp_world_size
         self.tp_num_v_heads = self.num_v_heads // tp_world_size
         self.tp_key_dim = self.key_dim // tp_world_size
         self.tp_value_dim = self.value_dim // tp_world_size
+        self.tp_qkv_dim = self.tp_key_dim * 2 + self.tp_value_dim
+        self.tp_qkvz_dim = self.tp_qkv_dim + self.tp_value_dim
+        self.tp_qkvzb_dim = self.tp_qkvz_dim + self.tp_num_v_heads
 
         assert self.num_k_heads % tp_world_size == 0, "num_k_heads must be divisible by tp_world_size"
         assert self.num_v_heads % self.num_k_heads == 0, "num_v_heads must be divisible by num_k_heads"
@@ -78,9 +80,7 @@ class LinearAttBackend(BaseAttBackend, ABC):
         return
 
     def _split_qkvzba(self, mixed_qkvzba):
-        qkv_dim = self.tp_key_dim * 2 + self.tp_value_dim
-        z_end = qkv_dim + self.tp_value_dim
-        b_end = z_end + self.tp_num_v_heads
+        qkv_dim, z_end, b_end = self.tp_qkv_dim, self.tp_qkvz_dim, self.tp_qkvzb_dim
         mixed_qkv = mixed_qkvzba[:, :qkv_dim]
         z = mixed_qkvzba[:, qkv_dim:z_end].view(-1, self.tp_num_v_heads, self.head_v_dim)
         b = mixed_qkvzba[:, z_end:b_end]
@@ -88,28 +88,17 @@ class LinearAttBackend(BaseAttBackend, ABC):
         return mixed_qkv, z, b, a
 
     def _rearrange_mixed_qkv(self, mixed_qkv, decode=False):
-        if decode:
-            query, key, value = torch.split(
-                mixed_qkv,
-                [self.tp_key_dim, self.tp_key_dim, self.tp_value_dim],
-                dim=-1,
-            )
-            batch_size = mixed_qkv.shape[0]
-            query = query.view(batch_size, 1, self.tp_num_k_heads, self.head_k_dim)
-            key = key.view(batch_size, 1, self.tp_num_k_heads, self.head_k_dim)
-            value = value.view(batch_size, 1, self.tp_num_v_heads, self.head_v_dim)
-            return query, key, value
-        else:
-            query, key, value = torch.split(
-                mixed_qkv,
-                [self.tp_key_dim, self.tp_key_dim, self.tp_value_dim],
-                dim=-1,
-            )
-            seq_len = query.shape[0]
-            query = query.view(1, seq_len, self.tp_num_k_heads, self.head_k_dim)
-            key = key.view(1, seq_len, self.tp_num_k_heads, self.head_k_dim)
-            value = value.view(1, seq_len, self.tp_num_v_heads, self.head_v_dim)
-            return query, key, value
+        # 保留上游单步解码的批次维度，预填充与 MTP 将查询打包成一条序列。
+        query, key, value = torch.split(
+            mixed_qkv,
+            [self.tp_key_dim, self.tp_key_dim, self.tp_value_dim],
+            dim=-1,
+        )
+        batch, length = (query.shape[0], 1) if decode else (1, query.shape[0])
+        query = query.view(batch, length, self.tp_num_k_heads, self.head_k_dim)
+        key = key.view(batch, length, self.tp_num_k_heads, self.head_k_dim)
+        value = value.view(batch, length, self.tp_num_v_heads, self.head_v_dim)
+        return query, key, value
 
     def create_att_prefill_state(self, infer_state: "InferStateInfo") -> "LinearAttPrefillAttState":
         return LinearAttPrefillAttState(backend=self, infer_state=infer_state)
@@ -123,6 +112,7 @@ class LinearAttPrefillAttState(BasePrefillAttState):
 
     b_conv_buffer_idx: torch.Tensor = None
     b_ssm_buffer_idx: torch.Tensor = None
+    chunk_indices: torch.Tensor = None
     has_initial_state: torch.Tensor = None
 
     def init_state(self):
@@ -133,7 +123,7 @@ class LinearAttPrefillAttState(BasePrefillAttState):
         self.b_ssm_buffer_idx = self.infer_state.req_manager.get_ssm_state_index(self.b_conv_buffer_idx)
         self.has_initial_state = self.infer_state.b_ready_cache_len > 0
         lengths = getattr(self.infer_state, "prefill_q_lengths", None)
-        if lengths is not None:
+        if lengths is not None and is_maca():
             chunk_layout(self.infer_state.b1_cu_q_seq_len).lengths = lengths
         return
 
@@ -157,8 +147,7 @@ class LinearAttPrefillAttState(BasePrefillAttState):
         conv_states, ssm_states, _ = self.infer_state.req_manager.get_mamba_cache(layer_num)
         # Prefill 只读写已提交的卷积窗口。
         if backend.mtp_step > 0:
-            conv_dim = backend.tp_key_dim * 2 + backend.tp_value_dim
-            if _conv_state_feat_last(conv_states, conv_dim):
+            if conv_states.shape[-1] == backend.tp_qkv_dim:
                 conv_states = conv_states[:, : backend.conv_kernel_dim - 1, :]
             else:
                 conv_states = conv_states[:, :, : -backend.mtp_step]
@@ -187,6 +176,7 @@ class LinearAttPrefillAttState(BasePrefillAttState):
             layer_weight.linear_conv1d.mm_param.weight,
             bias=layer_weight.linear_conv1d.bias,
             query_start_loc=infer_state.b1_cu_q_seq_len,
+            chunk_indices=self.chunk_indices,
             cache_indices=self.b_conv_buffer_idx,
             has_initial_state=self.has_initial_state,
             conv_states=conv_states,
@@ -195,56 +185,56 @@ class LinearAttPrefillAttState(BasePrefillAttState):
         )
         mixed_qkv = out_tensor.transpose(0, 1)
 
-        # Recurrent processing
         query, key, value = backend._rearrange_mixed_qkv(mixed_qkv)
-        # g and beta have shape (total_tokens, num_heads), need to unsqueeze to get (1, total_tokens, num_heads)
+        inputs = dict(
+            q=query,
+            k=key,
+            v=value,
+            g=g.unsqueeze(0),
+            beta=beta.unsqueeze(0),
+            cu_seqlens=infer_state.b1_cu_q_seq_len,
+        )
         if query.device.type == "npu":
             from lightllm.common.basemodel.triton_kernel.linear_att.fla.ops.fused_recurrent_npu import (
                 fused_recurrent_gated_delta_rule_npu,
             )
-            core_attn_out = fused_recurrent_gated_delta_rule_npu(
-                q=query,
-                k=key,
-                v=value,
-                g=g.unsqueeze(0),
-                beta=beta.unsqueeze(0),
+
+            return fused_recurrent_gated_delta_rule_npu(
+                **inputs,
                 initial_state=ssm_states,
                 state_indices=self.b_ssm_buffer_idx,
-                cu_seqlens=infer_state.b1_cu_q_seq_len,
                 use_qk_l2norm_in_kernel=True,
             )
-        elif query.device.type == "mlu":
+
+        # 分块路径按请求槽位原地更新状态，计算图中的空段跳过写回。
+        if self.chunk_indices is not None:
+            output, _ = backend.prefill_kernel(
+                **inputs,
+                initial_state=ssm_states,
+                state_indices=self.b_ssm_buffer_idx,
+                output_final_state=True,
+                use_qk_l2norm_in_kernel=True,
+            )
+            return output
+
+        # 其他后端按请求取出初始状态，并将最终状态转换为缓存精度后写回。
+        initial_state = ssm_states[self.b_ssm_buffer_idx]
+        if query.device.type == "mlu":
             from .mlu_gdn import mlu_chunk_gated_delta_rule
 
-            initial_state = ssm_states[self.b_ssm_buffer_idx]
-            core_attn_out, last_recurrent_state = mlu_chunk_gated_delta_rule(
-                q=query,
-                k=key,
-                v=value,
-                g=g.unsqueeze(0),
-                beta=beta.unsqueeze(0),
-                initial_state=initial_state,
-                cu_seqlens=infer_state.b1_cu_q_seq_len,
-            )
-            ssm_states[self.b_ssm_buffer_idx] = last_recurrent_state.to(ssm_states.dtype, copy=False)
+            output, final_state = mlu_chunk_gated_delta_rule(**inputs, initial_state=initial_state)
         else:
-            initial_state = ssm_states[self.b_ssm_buffer_idx]
-            core_attn_out, last_recurrent_state = backend.prefill_kernel(
-                q=query,
-                k=key,
-                v=value,
-                g=g.unsqueeze(0),
-                beta=beta.unsqueeze(0),
-                initial_state=initial_state,
-                output_final_state=True,
-                cu_seqlens=infer_state.b1_cu_q_seq_len,
-                use_qk_l2norm_in_kernel=True,
+            output, final_state = backend.prefill_kernel(
+                **inputs, initial_state=initial_state, output_final_state=True, use_qk_l2norm_in_kernel=True
             )
-            # The chunk kernel accumulates the recurrent state in float32 even when
-            # the state cache is configured as bfloat16. Advanced indexing does
-            # not perform an implicit dtype conversion for index_put.
-            ssm_states[self.b_ssm_buffer_idx] = last_recurrent_state.to(ssm_states.dtype, copy=False)
-        return core_attn_out
+        ssm_states[self.b_ssm_buffer_idx] = final_state.to(ssm_states.dtype, copy=False)
+        return output
+
+
+@lru_cache(maxsize=128)
+def _mtp_offsets(end: int, step: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    # 只读偏移由同一设备上的各批次共享，图回放时相同地址无需再次拷贝。
+    return torch.arange(0, end, step, device=device, dtype=dtype)
 
 
 @dataclasses.dataclass
@@ -253,8 +243,9 @@ class LinearAttDecodeAttState(BaseDecodeAttState):
     b_conv_buffer_idx: torch.Tensor = None
     b_ssm_buffer_idx: torch.Tensor = None
     b1_mtp_cu_q_seq_len: torch.Tensor = None
+    fixed_mtp_size: int = 0
     b_num_accepted_tokens: torch.Tensor = None
-    b_accepted_ssm_state_indices: torch.Tensor = None
+    b_accepted_ssm_state_indices: Optional[torch.Tensor] = None
 
     def init_state(self):
         draft_step = self.backend.model.mtp_manager.get_decode_draft_step(self.backend.model.is_mtp_draft_model)
@@ -296,23 +287,28 @@ class LinearAttDecodeAttState(BaseDecodeAttState):
         )
 
         att_batch_size = batch_size // mtp_size
-        self.b1_mtp_cu_q_seq_len = torch.arange(
-            0,
-            batch_size + 1,
-            mtp_size,
-            dtype=torch.int32,
-            device=self.infer_state.b_req_idx.device,
-        )
-        self.b_conv_buffer_idx = self.infer_state.b_req_idx.view(att_batch_size, mtp_size)[:, 0].contiguous()
+        self.fixed_mtp_size = mtp_size
+        req_idx = self.infer_state.b_req_idx
+        self.b1_mtp_cu_q_seq_len = _mtp_offsets(batch_size + 1, mtp_size, req_idx.device, torch.int32)
+        self.b_conv_buffer_idx = req_idx.view(att_batch_size, mtp_size)[:, 0].contiguous()
         self.b_num_accepted_tokens = self.infer_state.req_manager.req_to_mtp_state_index[self.b_conv_buffer_idx] + 1
-        self._init_mtp_ssm_buffer_idx(mtp_size)
+        # CoreX 独立增量与卷积共用请求号，图回放只需更新一次。
+        if not is_corex() or getattr(self.infer_state.req_manager, "ssm_deltas", None) is None:
+            self._init_mtp_ssm_buffer_idx(mtp_size)
 
     def _init_mtp_ssm_buffer_idx(self, mtp_size: int):
-        req_manager = self.infer_state.req_manager
-        assert mtp_size <= req_manager.mtp_step + 1
-        self.b_ssm_buffer_idx, self.b_accepted_ssm_state_indices = req_manager.get_mtp_ssm_indices(
-            self.b_conv_buffer_idx, self.b_num_accepted_tokens
-        )
+        att_batch_size = self.b_conv_buffer_idx.shape[0]
+        # Cache allocation uses the configured capacity, not the model-local decode width.
+        # Keep all slots addressable when the previous acceptance exceeds this step's width.
+        state_capacity = self.backend.mtp_step + 1
+        assert mtp_size <= state_capacity
+        b_ssm_buffer_start_idx = (self.b_conv_buffer_idx * state_capacity).view(att_batch_size, 1)
+        req_idx = self.infer_state.b_req_idx
+        state_offsets = _mtp_offsets(state_capacity, 1, req_idx.device, req_idx.dtype)
+        self.b_ssm_buffer_idx = b_ssm_buffer_start_idx + state_offsets
+        # CPU 和 NPU 显式计算读取槽位，NPU 图回放时原地更新该张量。
+        if self.b_conv_buffer_idx.device.type in ("cpu", "npu"):
+            self.b_accepted_ssm_state_indices = self.b_ssm_buffer_idx[:, 0] + self.b_num_accepted_tokens - 1
 
     def decode_att(
         self,
@@ -334,8 +330,7 @@ class LinearAttDecodeAttState(BaseDecodeAttState):
         mixed_qkv, z, b, a = backend._split_qkvzba(mixed_qkvzba)
         conv_states, ssm_states, deltas = self.infer_state.req_manager.get_mamba_cache(layer_num)
 
-        draft_step = self.backend.model.mtp_manager.get_decode_draft_step(self.backend.model.is_mtp_draft_model)
-        if draft_step > 0 or backend.mtp_step > 0:
+        if self.b_num_accepted_tokens is not None:
             if mixed_qkv.device.type == "npu":
                 core_attn_out = self._gdn_mtp_kernel_npu(
                     mixed_qkv,
@@ -381,8 +376,9 @@ class LinearAttDecodeAttState(BaseDecodeAttState):
         # conv+pack kernel to avoid materializing the post-conv qkv tensor
         # before immediately splitting it into q/k/v. NPU uses the 910B
         # recurrent (accurate vs PyTorch). CUDA keeps the GPU-style grid.
+        is_npu = mixed_qkv.device.type == "npu"
         conv_weight = layer_weight.linear_conv1d.mm_param.weight
-        if mixed_qkv.device.type == "npu":
+        if is_npu:
             if getattr(layer_weight, "linear_conv1d_mtp_weight_t", None) is None:
                 layer_weight.linear_conv1d_mtp_weight_t = conv_weight.transpose(0, 1).contiguous()
             conv_weight = layer_weight.linear_conv1d_mtp_weight_t
@@ -402,7 +398,7 @@ class LinearAttDecodeAttState(BaseDecodeAttState):
             backend.tp_num_v_heads,
             backend.head_v_dim,
         )
-        if mixed_qkv.device.type == "npu":
+        if is_npu:
             from lightllm.common.basemodel.triton_kernel.linear_att.gdn_decode_npu import (
                 fused_recurrent_decode_npu,
             )
@@ -465,11 +461,8 @@ class LinearAttDecodeAttState(BaseDecodeAttState):
             query_start_loc=cu_seqlens_q,
         )
 
-        query, key, value = backend._rearrange_mixed_qkv(mixed_qkv, decode=False)
-        assert self.b_ssm_buffer_idx.dim() == 2, "SSM buffer idx must be 2D [N, S+1]"
-        # #8b: b_num_accepted_tokens >= 1 is guaranteed upstream: init/cache restore set 1,
-        # and MTP decode only writes values in [1, mtp_step+1]. The old per-layer per-step
-        # .all() D2H sync stalled the GPU on the eager decode hot path; it is redundant here.
+        query, key, value = backend._rearrange_mixed_qkv(mixed_qkv)
+        indices = self.b_conv_buffer_idx if self.b_ssm_buffer_idx is None else self.b_ssm_buffer_idx
         core_attn_out, _ = mtp_fused_recurrent_gated_delta_rule(
             q=query,
             k=key,
@@ -477,10 +470,11 @@ class LinearAttDecodeAttState(BaseDecodeAttState):
             initial_state=ssm_states,
             final_state=ssm_states,
             cu_seqlens=cu_seqlens_q,
-            ssm_state_indices=self.b_ssm_buffer_idx,
-            ssm_state_write_indices=self.b_ssm_buffer_idx,
+            ssm_state_indices=indices,
+            ssm_state_write_indices=indices,
             compact_state=backend.compact_mtp_state,
-            contiguous_slots=backend.compact_mtp_state,
+            contiguous_slots=True,
+            fixed_mtp_size=self.fixed_mtp_size,
             num_accepted_tokens=self.b_num_accepted_tokens,
             A_log=layer_weight.linear_A_log.weight,
             dt_bias=layer_weight.linear_dt_bias.weight,

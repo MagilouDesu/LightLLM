@@ -2,6 +2,7 @@ import torch
 import dataclasses
 import triton
 from lightllm.utils.envs_utils import get_added_mtp_kv_layer_num, get_env_start_args
+from lightllm.utils.config_utils import QWEN4_MODEL_TYPES
 from lightllm.utils.log_utils import init_logger
 from lightllm.utils.torch_dtype_utils import get_torch_dtype
 
@@ -185,6 +186,7 @@ class LinearAttCacheConfig:
             "qwen3_5_moe",
             "qwen3_5_text",
             "qwen3_5_moe_text",
+            *QWEN4_MODEL_TYPES,
         ]
         llm_config = model_cfg.get("text_config", model_cfg)
         if model_type == "sensenova_loop":

@@ -162,7 +162,7 @@ class StartArgs:
     quant_cfg: Optional[str] = field(default=None)
     vit_quant_type: Optional[str] = field(default="none")
     vit_quant_cfg: Optional[str] = field(default=None)
-    expert_dtype: Optional[str] = field(default=None, metadata={"choices": ["fp8", "fp4"]})
+    expert_dtype: Optional[str] = field(default=None, metadata={"choices": ["fp8", "fp4", "int8", "bf16"]})
     llm_prefill_att_backend: List[str] = field(
         default_factory=lambda: ["auto"],
         metadata={"choices": ["auto", "triton", "fa3", "flashinfer", "flashqla"]},

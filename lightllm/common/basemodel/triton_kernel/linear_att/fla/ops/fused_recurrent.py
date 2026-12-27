@@ -64,9 +64,7 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     stride_init_state_token: tl.constexpr,
     stride_final_state_token: tl.constexpr,
     stride_indices_seq: tl.constexpr,
-    stride_indices_tok: tl.constexpr,
     stride_write_indices_seq: tl.constexpr,  # NEW: stride for write indices
-    stride_write_indices_tok: tl.constexpr,  # NEW: stride for write indices
     SOFTPLUS_BETA: tl.constexpr,  # softplus beta parameter (default 1.0)
     SOFTPLUS_THRESHOLD: tl.constexpr,  # softplus threshold (default 20.0)
     USE_INITIAL_STATE: tl.constexpr,  # whether to use initial state
@@ -202,7 +200,12 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
         else:
             p_ht = ht + (bos + i_t) * stride_final_state_token
         p_ht = p_ht + i_hv * K * V + o_k[:, None] * V + o_v[None, :]
-        tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
+        saved = b_h.to(p_ht.dtype.element_ty)
+        tl.store(p_ht, saved, mask=mask_h)
+        if IS_SPEC_DECODING and INPLACE_FINAL_STATE:
+            # 下一个验证 token 读到的状态必须与单独执行一次解码时
+            # 从持久化缓存中读到的状态一致。
+            b_h = saved.to(tl.float32)
 
         p_q += stride_q_tok
         p_k += stride_k_tok
@@ -346,9 +349,6 @@ def _mlu_decode_recurrent(
 
 def _as_ixf_seq(x: torch.Tensor) -> torch.Tensor:
     assert x.shape[1] == 1, f"decode expects one query per request, got {tuple(x.shape)}"
-    if x.is_contiguous():
-        # (B, 1, H, D) contiguous and (1, B, H, D) share one memory layout.
-        return x.view(1, x.shape[0], *x.shape[2:])
     return x.contiguous().view(1, x.shape[0], *x.shape[2:])
 
 
@@ -529,10 +529,15 @@ def fused_recurrent_gated_delta_rule_fwd(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     B, T, H, K, V = *k.shape, v.shape[-1]
     HV = v.shape[2]
+    single_token = T == 1
+    fuse_gating = A_log is not None
+    corex = is_corex()
+    # ixFormer 要求状态和激活值同为 FP16 或 BF16，FP32 状态走 Triton。
     if (
-        is_corex()
-        and T == 1
-        and A_log is not None
+        corex
+        and single_token
+        and fuse_gating
+        and initial_state.dtype == q.dtype
         and q.dtype in (torch.float16, torch.bfloat16)
     ):
         return _corex_decode_recurrent(
@@ -559,13 +564,14 @@ def fused_recurrent_gated_delta_rule_fwd(
     a_raw, stride_a_tok = _ensure_gate_token_strided(a_raw, HV)
     b_raw, stride_b_tok = _ensure_gate_token_strided(b_raw, HV)
     # Qwen3Next decode on MLU always arrives here: T=1, fused gating, inplace state.
+    is_mlu = q.device.type == "mlu"
     if (
-        q.device.type == "mlu"
-        and T == 1
+        is_mlu
+        and single_token
         and cu_seqlens is None
         and num_accepted_tokens is None
         and ssm_state_write_indices is None
-        and A_log is not None
+        and fuse_gating
         and use_qk_l2norm_in_kernel
         and inplace_final_state
         and ssm_state_indices is not None
@@ -595,16 +601,21 @@ def fused_recurrent_gated_delta_rule_fwd(
         )
 
     BK = triton.next_power_of_2(K)
-    if T == 1 and q.device.type != "mlu":
+    if single_token and not is_mlu:
         # CUDA decode: larger BV cuts the grid, and extra warps help at T=1.
         BV = min(triton.next_power_of_2(V), 32)
         num_warps = 4
+        num_stages = 1
+    elif num_accepted_tokens is not None and corex:
+        # 保持与 CoreX MTP 验证内核相同的 K 维归约顺序。
+        BV = min(triton.next_power_of_2(V), 16)
+        num_warps = 1
         num_stages = 1
     else:
         # General kernel, including MLU calls that miss the dedicated decode path.
         BV = min(triton.next_power_of_2(V), 8)
         num_warps = 1
-        num_stages = 1 if T == 1 else 3
+        num_stages = 1 if single_token else 3
     NK, NV = triton.cdiv(K, BK), triton.cdiv(V, BV)
 
     if out is not None:
@@ -622,23 +633,25 @@ def fused_recurrent_gated_delta_rule_fwd(
     # Strides for read indices. The kernel advances along a row with `+ i_t`
     # (token stride 1), so 2D index tensors must have contiguous rows.
     if ssm_state_indices is None:
-        stride_indices_seq, stride_indices_tok = 1, 1
+        stride_indices_seq = 1
     elif ssm_state_indices.ndim == 1:
-        stride_indices_seq, stride_indices_tok = ssm_state_indices.stride(0), 1
+        stride_indices_seq = ssm_state_indices.stride(0)
     else:
         assert ssm_state_indices.stride(-1) == 1, "2D ssm_state_indices must have contiguous rows"
-        stride_indices_seq, stride_indices_tok = ssm_state_indices.stride()
+        stride_indices_seq, _ = ssm_state_indices.stride()
 
     # Strides for write indices (if provided); same contiguous-row requirement
     if ssm_state_write_indices is None:
-        stride_write_indices_seq, stride_write_indices_tok = 1, 1
+        stride_write_indices_seq = 1
     elif ssm_state_write_indices.ndim == 1:
-        stride_write_indices_seq, stride_write_indices_tok = ssm_state_write_indices.stride(0), 1
+        stride_write_indices_seq = ssm_state_write_indices.stride(0)
     else:
         assert ssm_state_write_indices.stride(-1) == 1, "2D ssm_state_write_indices must have contiguous rows"
-        stride_write_indices_seq, stride_write_indices_tok = ssm_state_write_indices.stride()
+        stride_write_indices_seq, _ = ssm_state_write_indices.stride()
 
-    fuse_gating = A_log is not None
+    if not fuse_gating and beta is None:
+        # 非融合门控按 V 头读取 beta，V 头数可能多于 Q 头数。
+        beta = q.new_ones((B, T, HV))
     grid = (NK, NV, N * HV)
     fused_recurrent_gated_delta_rule_fwd_kernel[grid](
         q=q,
@@ -675,9 +688,7 @@ def fused_recurrent_gated_delta_rule_fwd(
         stride_init_state_token=stride_init_state_token,
         stride_final_state_token=stride_final_state_token,
         stride_indices_seq=stride_indices_seq,
-        stride_indices_tok=stride_indices_tok,
         stride_write_indices_seq=stride_write_indices_seq,
-        stride_write_indices_tok=stride_write_indices_tok,
         SOFTPLUS_BETA=1.0,
         SOFTPLUS_THRESHOLD=20.0,
         IS_BETA_HEADWISE=False if fuse_gating else (beta.ndim == v.ndim),
@@ -822,9 +833,6 @@ def fused_recurrent_gated_delta_rule(
         scale = k.shape[-1] ** -0.5
     else:
         assert scale > 0, "scale must be positive"
-    fuse_gating = A_log is not None
-    if not fuse_gating and beta is None:
-        beta = torch.ones_like(q[..., 0])
     o, final_state = FusedRecurrentFunction.apply(
         q,
         k,

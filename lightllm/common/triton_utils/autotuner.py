@@ -120,7 +120,12 @@ class Autotuner:
         self.cached_configs = {}
         self.fast_match_configs = collections.defaultdict(dict)
         self.warmuped_configs_set = set()
-        self.arg_names = [param.name for param in inspect.signature(self.fn).parameters.values()]
+        parameters = inspect.signature(self.fn).parameters
+        self.arg_names = list(parameters)
+        # 调用方省略可选参数时，调优键也应使用算子签名里的默认值。
+        self._arg_defaults = {
+            name: p.default for name, p in parameters.items() if p.default is not inspect.Parameter.empty
+        }
         self._argname_to_pos = {name: idx for idx, name in enumerate(self.arg_names)}
         self._pos_to_argname = {idx: name for idx, name in enumerate(self.arg_names)}
 
@@ -243,7 +248,6 @@ class Autotuner:
         return True
 
     def kernel_warmup(self, static_key, *args, **kwargs):
-        new_args, new_kwargs, origin_list, new_list = self._mutate_args_clone(args, kwargs)
         run_config = kwargs.get("run_config")
         config_key = (
             ("default",)
@@ -253,13 +257,13 @@ class Autotuner:
         hash_key = str(config_key) + str(static_key)
         if hash_key in self.warmuped_configs_set:
             return
+        # 只为首次预热复制可写参数，单次调用结束后副本即可释放。
+        new_args, new_kwargs, _, _ = self._mutate_args_clone(args, kwargs)
         try:
             self.fn(*new_args, **new_kwargs)
             self.warmuped_configs_set.add(hash_key)
         except:
             pass
-        finally:
-            self._recover_mutated_args(origin_list=origin_list, new_list=new_list)
         return
 
     def _bench(self, *args, n_repeat=3, n_retries=3, **kwargs):
@@ -414,7 +418,7 @@ class Autotuner:
                     new_args[pos] = None if args[pos] is None else args[pos].clone()
                     origin_list.append(args[pos])
                     new_list.append(new_args[pos])
-                else:
+                elif self._arg_defaults.get(name, inspect.Parameter.empty) is not None:
                     raise KeyError(f"Missing argument '{name}' required to be mutated")
         return tuple(new_args), new_kwargs, origin_list, new_list
 
@@ -435,6 +439,8 @@ class Autotuner:
             pos = self._argname_to_pos.get(name, None)
             if pos is not None and pos < len(args):
                 values.append(args[pos])
+            elif name in self._arg_defaults:
+                values.append(self._arg_defaults[name])
             else:
                 raise KeyError(f"Missing argument '{name}' required by key function")
         return tuple(values)

@@ -64,7 +64,9 @@ def chunk_fwd_kernel_o(
             tl.load(cu_seqlens + i_n + 1).to(tl.int32),
         )
         T = eos - bos
-        NT = tl.cdiv(T, BT)
+        # 计算图按分块数上界启动，空块没有对应的隐状态。
+        if i_t * BT >= T:
+            return
     else:
         NT = tl.cdiv(T, BT)
         i_tg = i_b * NT + i_t
@@ -170,7 +172,8 @@ def chunk_fwd_o(
     B, T, Hg, K, V = *q.shape, v.shape[-1]
     H = v.shape[-2]
     BT = 64 if FLA_GDN_FIX_BT else min(chunk_size, max(16, triton.next_power_of_2(T)))
-    chunk_indices = prepare_chunk_indices(cu_seqlens, BT) if cu_seqlens is not None else None
+    # 仅当整批能放入一个更小的时间块时才缩小 BT，此时每个非空请求仍恰好占一块。
+    chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size) if cu_seqlens is not None else None
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
     if scale is None:
         scale = k.shape[-1] ** -0.5

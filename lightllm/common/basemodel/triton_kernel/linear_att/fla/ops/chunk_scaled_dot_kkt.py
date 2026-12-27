@@ -54,6 +54,8 @@ def chunk_scaled_dot_kkt_fwd_kernel(
             tl.load(cu_seqlens + i_n + 1).to(tl.int32),
         )
         T = eos - bos
+        if i_t * BT >= T:
+            return
     else:
         bos, eos = i_b * T, i_b * T + T
     o_t = i_t * BT + tl.arange(0, BT)

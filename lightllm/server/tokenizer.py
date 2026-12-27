@@ -22,6 +22,7 @@ from transformers import AutoTokenizer, PreTrainedTokenizer, PreTrainedTokenizer
 from transformers.convert_slow_tokenizer import convert_slow_tokenizer
 from transformers.configuration_utils import PretrainedConfig
 from lightllm.utils.log_utils import init_logger
+from lightllm.utils.config_utils import QWEN4_MODEL_TYPES
 from ..models.tarsier2.model import Tarsier2Tokenizer
 
 logger = init_logger(__name__)
@@ -156,5 +157,8 @@ def get_tokenizer(
             processor = AutoProcessor.from_pretrained(tokenizer_name)
             image_processor = processor.image_processor
         tokenizer = Gemma4Tokenizer(tokenizer, model_cfg, image_processor=image_processor)
+    elif model_type in QWEN4_MODEL_TYPES:
+        from lightllm.models.qwen4_moe.tokenizer import Qwen4MoeTokenizer
 
+        tokenizer = Qwen4MoeTokenizer(tokenizer, tokenizer_name, model_cfg)
     return tokenizer

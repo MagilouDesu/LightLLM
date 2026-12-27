@@ -100,9 +100,8 @@ class LinearAttMemOperator(BaseMemManagerOperator):
 
         from lightllm.server.router.model_infer.infer_batch import g_infer_context
 
-        g_infer_context.req_manager.copy_big_page_buffer_to_linear_att_state(
-            big_page_buffer_idx=big_page_buffer_ids_cpu[-1],
-            req=req,
+        g_infer_context.req_manager.restore_linear_att_state(
+            req, mem_manager.linear_att_big_page_buffers, big_page_buffer_ids_cpu[-1]
         )
 
         return
@@ -443,7 +442,8 @@ def _copy_paged_kv_kernel(
     BLOCK: tl.constexpr,
 ):
     token = tl.program_id(0)
-    layer = tl.program_id(1)
+    # 大容量 KV 池的跨层偏移会超过 int32，乘层步长前先扩展位宽。
+    layer = tl.program_id(1).to(tl.int64)
     tile = tl.program_id(2)
     src = tl.load(src_ptr + token)
     dst = tl.load(dst_ptr + token)

@@ -1,7 +1,6 @@
 import torch
 import time
 from typing import List, Tuple
-from lightllm.common.basemodel.triton_kernel.mtp_utils import gen_b_req_mtp_start_loc
 from lightllm.server.router.model_infer.mode_backend.base_backend import ModeBackend
 from lightllm.common.basemodel.batch_objs import ModelOutput, ModelInput
 from lightllm.server.router.model_infer.infer_batch import g_infer_context, InferReq
@@ -508,9 +507,8 @@ class DPChunkedPrefillBackend(ModeBackend):
                 )
                 next_token_ranks = self._get_next_token_ranks(model_output.logits, next_token_ids)
 
-                b_req_mtp_start_loc = gen_b_req_mtp_start_loc(
-                    b_mtp_index=model_input.b_mtp_index,
-                    num_reqs=req_num,
+                b_req_mtp_start_loc = self.model.req_manager.req_sampling_params_manager.get_mtp_start_loc(
+                    model_input.b_mtp_index, req_num
                 )
 
                 mtp_accept_len, accepted_index = mtp_utils.verify_mtp_tokens(
@@ -797,9 +795,8 @@ class DPChunkedPrefillBackend(ModeBackend):
                     (model_input0.b_mtp_index, model_input1.b_mtp_index),
                     dim=0,
                 )
-                b_req_mtp_start_loc = gen_b_req_mtp_start_loc(
-                    b_mtp_index=b_mtp_index,
-                    num_reqs=req_num,
+                b_req_mtp_start_loc = self.model.req_manager.req_sampling_params_manager.get_mtp_start_loc(
+                    b_mtp_index, req_num
                 )
                 mtp_accept_len, accepted_index = mtp_utils.verify_mtp_tokens(
                     backend=self,

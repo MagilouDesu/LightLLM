@@ -79,8 +79,10 @@ class w8a8QuantizationMethod(BaseQuantizationMethod):
 
     def quantize(self, weight: torch.Tensor, output: WeightPack) -> None:
         weight = weight.float().to(device=self.target_device)
-        scale = weight.abs().max(dim=-1)[0] / 127
-        weight = weight / scale.reshape(-1, 1)
+        # 普通权重沿最后一维归约，打包专家的 K 维分布在首尾两轴。
+        dims = -1 if weight.shape[:-1] == output.weight_scale.shape else (0, -1)
+        scale = weight.abs().amax(dim=dims) / 127
+        weight = weight / scale.unsqueeze(-1)
         weight = torch.round(weight.clamp(min=-127, max=127)).to(dtype=torch.int8)
         output.weight.copy_(weight)
         output.weight_scale.copy_(scale)
@@ -142,15 +144,35 @@ class w8a8QuantizationMethod(BaseQuantizationMethod):
         return mm_param, mm_param_list
 
 
-# One workspace for every layer. Each get() builds a new method object, so a
-# per-instance buffer would keep a padded copy of every linear_in weight.
-_corex_pad_w = None
-_corex_pad_s = None
-_corex_pad_b = None
+class _CorexPaddedWeight(WeightPack):
+    """在同一块对齐的存储上，为权重加载和小规模矩阵乘法提供有效行视图。"""
+
+    def __init__(self, padded: WeightPack, n: int):
+        super().__init__(padded.weight[:n], padded.weight_scale[:n])
+        self.padded = padded
 
 
 @QUANTMETHODS.register(["w8a8-vllm", "w8a8"], platform="corex")
 class w8a8CorexQuantizationMethod(w8a8QuantizationMethod):
+    force_gemm = False
+
+    def create_weight(self, out_dims, in_dim, dtype, device_id):
+        n = sum(out_dims)
+        pad_n = -n % 128 if n >= 1024 else 0
+        # ixFormer 的 TN GEMM 要求四字节对齐。提前对齐行步长，保持实际点积长度不变。
+        pad_k = -in_dim % 64 if self.force_gemm and in_dim % 4 == 0 and n % 4 == 0 else 0
+        packed, shards = super().create_weight([*out_dims, pad_n], in_dim + pad_k, dtype, device_id)
+        tail = shards.pop()
+        if pad_k:
+            for part in (packed, *shards):
+                part.weight = part.weight[:, :in_dim]
+        if not pad_n:
+            return packed, shards
+
+        tail.weight.zero_()
+        tail.weight_scale.zero_()
+        return _CorexPaddedWeight(packed, n), shards
+
     def apply(
         self,
         input_tensor: torch.Tensor,
@@ -159,76 +181,62 @@ class w8a8CorexQuantizationMethod(w8a8QuantizationMethod):
         workspace: Optional[torch.Tensor] = None,
         use_custom_tensor_mananger: bool = True,
         bias: Optional[torch.Tensor] = None,
+        allow_strided_output: bool = False,
     ) -> torch.Tensor:
         import ixformer.inference.functions as ixf
 
         x = input_tensor.contiguous()
-        weight = weight_pack.weight
-        m, n = x.shape[0], weight.shape[0]
-        x_q = torch.empty(x.shape, dtype=torch.int8, device=x.device)
-        x_scale = torch.empty((m,), dtype=torch.float32, device=x.device)
+        x_q = torch.empty_like(x, dtype=torch.int8)
+        x_scale = x.new_empty((x.shape[0],), dtype=torch.float32)
         ixf.dynamic_scaled_int8_quant(x_q, x, x_scale)
-        if out is None:
-            if use_custom_tensor_mananger:
-                out = self.cache_manager.alloc_tensor((m, n), x.dtype, device=x.device)
-            else:
-                out = torch.empty((m, n), dtype=x.dtype, device=x.device)
-        align = 128
-        if weight.ndim == 2 and m >= 128 and n >= 1024 and n % align != 0:
-            global _corex_pad_w, _corex_pad_s, _corex_pad_b
-            n_pad = (n + align - 1) // align * align
-            scale = weight_pack.weight_scale
-            w_buf = _corex_pad_w
-            if (
-                w_buf is None
-                or w_buf.shape != (n_pad, weight.shape[1])
-                or w_buf.device != weight.device
-                or w_buf.dtype != weight.dtype
-            ):
-                _corex_pad_w = torch.empty((n_pad, weight.shape[1]), dtype=weight.dtype, device=weight.device)
-                _corex_pad_s = torch.empty((n_pad,), dtype=scale.dtype, device=weight.device)
-                _corex_pad_b = None
-            w_buf = _corex_pad_w
-            s_buf = _corex_pad_s
-            w_buf[:n].copy_(weight)
-            w_buf[n:].zero_()
-            s_buf[:n].copy_(scale.reshape(-1))
-            s_buf[n:].zero_()
-            b_buf = None
+        return self.apply_quantized(
+            x_q, x_scale, weight_pack, x.dtype, out, use_custom_tensor_mananger, bias,
+            allow_strided_output=allow_strided_output,
+        )
+
+    def apply_quantized(
+        self,
+        x_q,
+        x_scale,
+        weight_pack,
+        out_dtype,
+        out=None,
+        use_custom_tensor_mananger=True,
+        bias=None,
+        allow_strided_output=False,
+    ):
+        import ixformer.inference.functions as ixf
+
+        m, n = x_q.shape[0], weight_pack.weight.shape[0]
+        # 直接调用 GEMM 会跳过 ixFormer 的行对齐处理。
+        use_gemm = self.force_gemm and weight_pack.weight.stride(0) % 64 == 0
+        padded = isinstance(weight_pack, _CorexPaddedWeight) and (use_gemm or m > 16)
+        if padded:
+            weight_pack = weight_pack.padded
             if bias is not None:
-                if (
-                    _corex_pad_b is None
-                    or _corex_pad_b.numel() != n_pad
-                    or _corex_pad_b.dtype != bias.dtype
-                    or _corex_pad_b.device != bias.device
-                ):
-                    _corex_pad_b = torch.empty((n_pad,), dtype=bias.dtype, device=bias.device)
-                b_buf = _corex_pad_b
-                b_buf[:n].copy_(bias.reshape(-1))
-                b_buf[n:].zero_()
-            out_pad = torch.empty((m, n_pad), dtype=x.dtype, device=x.device)
-            ixf.w8a8(
-                x_q,
-                w_buf,
-                x_scale,
-                s_buf,
-                bias=b_buf,
-                output=out_pad,
-                format="TN",
-                out_dtype=x.dtype,
-            )
-            out.copy_(out_pad[:, :n])
-            return out
-        return ixf.w8a8(
+                bias = F.pad(bias.reshape(-1), (0, weight_pack.weight.shape[0] - n))
+
+        # GDN 可以直接使用带填充的输出视图，省去连续缓冲区及拷贝。
+        if out is None and not (padded and allow_strided_output):
+            if use_custom_tensor_mananger:
+                out = self.cache_manager.alloc_tensor((m, n), out_dtype, device=x_q.device)
+            else:
+                out = x_q.new_empty((m, n), dtype=out_dtype)
+        matmul = ixf.w8a8_gemm if use_gemm else ixf.w8a8
+        result = matmul(
             x_q,
-            weight,
+            weight_pack.weight,
             x_scale,
             weight_pack.weight_scale,
             bias=bias,
-            output=out,
+            output=None if padded else out,
             format="TN",
-            out_dtype=x.dtype,
+            out_dtype=out_dtype,
         )
+        if not padded:
+            return out
+        result = result[:, :n]
+        return result if out is None else out.copy_(result)
 
     @property
     def method_name(self):

@@ -43,6 +43,7 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
     b_req_idx = []
     b_seq_len = []
     b_q_seq_len = []
+    b_last_mem_index = []
     batch_multimodal_params = []
     b_ready_cache_len = []
     b_mtp_index = []
@@ -60,15 +61,15 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
         else:
             input_token_ids = req.get_input_token_ids()
 
-        b_prefill_has_output.append(False if len(input_token_ids) < req.get_cur_total_len() else True)
-
         seq_len = len(input_token_ids)
+        b_prefill_has_output.append(seq_len == req.get_cur_total_len())
         input_token_len = seq_len - req.cur_kv_len
 
         input_id = input_token_ids[req.cur_kv_len :]
 
         b_seq_len.append(seq_len)
         b_q_seq_len.append(input_token_len)
+        b_last_mem_index.append(req.last_kv_mem_index)
         input_ids.append(input_id)
         total_token_num += seq_len
         b_ready_cache_len.append(req.cur_kv_len)
@@ -97,6 +98,8 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
     b_seq_len = torch.tensor(b_seq_len, dtype=torch.int32, device="cpu")
     b_is_decode_req = torch.tensor(b_is_decode_req, dtype=torch.bool, device="cpu")
     b_mtp_index = torch.tensor(b_mtp_index, dtype=torch.int32, device="cpu")
+    b_last_mem_index = torch.tensor(b_last_mem_index, dtype=torch.int32, device="cpu")
+    b_ready_cache_len_cpu = b_ready_cache_len
     b_ready_cache_len = torch.tensor(b_ready_cache_len, dtype=torch.int32, device="cpu")
     b_prefill_start_loc = torch.tensor(q_starts, dtype=torch.int32, device="cpu")
 
@@ -106,7 +109,9 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
             input_ids.shape[0], b_seq_len, b_ready_cache_len
         )
         g_infer_context.radix_cache.free_radix_cache_to_get_enough_token(token_num)
-    mem_indexes = g_infer_context.req_manager.alloc_mem_indices(input_ids.shape[0], b_seq_len, b_ready_cache_len)
+    mem_indexes = g_infer_context.req_manager.alloc_mem_indices(
+        input_ids.shape[0], b_seq_len, b_ready_cache_len, b_last_mem_index=b_last_mem_index
+    )
     b_last_mem_index = g_infer_context.req_manager.calc_last_mem_index_in_prefill(
         mem_indexes, b_seq_len, b_ready_cache_len
     )
@@ -128,16 +133,13 @@ def prepare_prefill_inputs(req_objs: List[InferReq], is_chuncked_mode: bool) -> 
         b_is_decode_req=b_is_decode_req,
         b_ready_cache_len=b_ready_cache_len,
         b_prefill_start_loc=b_prefill_start_loc,
+        b_ready_cache_len_cpu=b_ready_cache_len_cpu,
         token_lookback=token_lookback,
         is_prefill=True,
         b_prefill_has_output_cpu=b_prefill_has_output,
         multimodal_params=batch_multimodal_params,
         prefill_request_slices=prefill_request_slices,
-        prefill_q_lengths=(
-            tuple(b_q_seq_len)
-            if g_infer_context.is_linear_att_mixed_model and g_infer_context.platform_backend.name == "maca"
-            else None
-        ),
+        prefill_q_lengths=tuple(b_q_seq_len) if g_infer_context.is_linear_att_mixed_model else None,
     )
 
     return model_input, run_reqs

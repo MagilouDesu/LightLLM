@@ -15,6 +15,8 @@ logger = init_logger(__name__)
 EXPERT_DTYPE_TO_QUANT_TYPE = {
     "fp8": "fp8w8a8-b128-deepgemm",
     "fp4": "fp4fp8-b32-deepgemm",
+    "int8": "w8a8-vllm",
+    "bf16": "none",
 }
 SUPPORTED_EXPERT_DTYPES = tuple(EXPERT_DTYPE_TO_QUANT_TYPE)
 
@@ -58,6 +60,8 @@ class Quantcfg:
             self.hf_quantization_config = None
             self._mapping_expert_quant_method()
             return
+        if self.start_args_expert_dtype in ("bf16", "int8"):
+            raise ValueError(f"--expert_dtype {self.start_args_expert_dtype} requires an unquantized checkpoint")
         self.quantized_weight = True
         activation_scheme = network_config.get("activation_scheme", "dynamic")
         self.static_activation = activation_scheme == "static"

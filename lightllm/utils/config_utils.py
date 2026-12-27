@@ -7,6 +7,8 @@ from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
 
+QWEN4_MODEL_TYPES = ("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text")
+
 
 def get_config_json(model_path: str):
     with open(os.path.join(model_path, "config.json"), "r") as file:
@@ -249,10 +251,10 @@ def get_layer_num(model_path: str) -> int:
 
 
 def get_eos_token_ids(model_path: str) -> Optional[List[int]]:
-    # gemma4 special eos_token_id
+    # 这些模型还可能在 generation_config.json 中指定额外的停止 token。
     try:
         model_type = get_model_type(model_path)
-        assert model_type == "gemma4"
+        assert model_type in ("gemma4", *QWEN4_MODEL_TYPES)
 
         generation_config_path = os.path.join(model_path, "generation_config.json")
         with open(generation_config_path, "r") as file:
@@ -489,6 +491,8 @@ def has_vision_module(model_path: str) -> bool:
         ):
             # Qwen3OmniMoeVisionTransformerPretrainedModel
             return True
+        elif model_type in ("qwen4_moe", "qwen4_exp"):
+            return model_cfg.get("vision_config") is not None
         elif model_type in ["qwen3_5", "sensenova_loop", "qwen3_5_moe"]:
             return True
         else:
@@ -534,6 +538,7 @@ def is_linear_att_mixed_model(model_path: str) -> bool:
             "qwen3_5_moe",
             "qwen3_5_text",
             "qwen3_5_moe_text",
+            *QWEN4_MODEL_TYPES,
         ]
     except:
         logger.info(f"model path: {model_path} does not has linear hybrid attention")
@@ -563,8 +568,10 @@ def get_tool_call_parser_for_model(model_path: str) -> Optional[str]:
     if model_type is None:
         return None
 
-    # Qwen3.5 series
-    if model_type in ["qwen3_5", "sensenova_loop", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text"]:
+    # Qwen3.5 和 Qwen4 系列
+    if model_type in [
+        "qwen3_5", "sensenova_loop", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text", *QWEN4_MODEL_TYPES
+    ]:
         return "qwen3_coder"
 
     # Qwen3 series
@@ -620,6 +627,7 @@ def get_reasoning_parser_for_model(model_path: str) -> Optional[str]:
         "qwen3_5_moe",
         "qwen3_5_text",
         "qwen3_5_moe_text",
+        *QWEN4_MODEL_TYPES,
     ]:
         return "qwen3"
 

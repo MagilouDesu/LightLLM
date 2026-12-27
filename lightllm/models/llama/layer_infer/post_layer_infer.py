@@ -8,11 +8,15 @@ from lightllm.models.llama.layer_weights.pre_and_post_layer_weight import LlamaP
 from lightllm.models.llama.infer_struct import LlamaInferStateInfo
 from lightllm.common.basemodel import PostLayerInferTpl
 from lightllm.common.basemodel.triton_kernel.logits_transpose import transpose_logits
-from lightllm.distributed.communication_op import all_gather
+from lightllm.distributed.communication_op import all_gather, all_gather_into_tensor
+from lightllm.utils.device_utils import is_corex
 
 
 class LlamaPostLayerInfer(PostLayerInferTpl):
     """ """
+
+    # 只有采用分布式 argmax 的固定步数草稿模型才启用此选项。
+    keep_decode_logits_sharded = False
 
     def __init__(self, network_config):
         super().__init__(network_config)
@@ -23,46 +27,16 @@ class LlamaPostLayerInfer(PostLayerInferTpl):
         return layer_weight.final_norm_weight_(input=input, eps=self.eps_, alloc_func=self.alloc_tensor)
 
     def _slice_get_last_input(self, input_embdings: torch.Tensor, infer_state: LlamaInferStateInfo):
-        embed_dim_ = input_embdings.shape[1]
-        if infer_state.is_prefill and infer_state.is_token_healing:
-            batch_size = infer_state.batch_size
-            b_seq_len_numpy = (infer_state.b_seq_len - infer_state.b_ready_cache_len).detach().cpu().numpy()
-            select_index = []
-            start_index = 0
-            select_token_num = 0
-            for cur_len in b_seq_len_numpy:
-                select_index.append(start_index + cur_len - 1)
-                start_index += cur_len
-                select_token_num += 1
-
-            last_index = torch.tensor(select_index, dtype=torch.long, device=input_embdings.device)
-            last_input = self.alloc_tensor((select_token_num, embed_dim_), dtype=input_embdings.dtype, device=input_embdings.device)
-            last_input[:, :] = input_embdings[last_index, :]
-            return last_input, select_token_num
-
-        if infer_state.is_prefill:
-            # logits 始终只取每个请求最后一个位置的 hidden state，用于正常采样。
-            batch_size = infer_state.batch_size
-            last_input = self.alloc_tensor((batch_size, embed_dim_), dtype=input_embdings.dtype, device=input_embdings.device)
-            last_index = (
-                torch.cumsum(infer_state.b_seq_len - infer_state.b_ready_cache_len, dim=0, dtype=torch.long) - 1
-            )
-            last_input[:, :] = input_embdings[last_index, :]
-
-            # 在开启 return_all_prompt_logics 模式时，额外保存整个 prefill 阶段
-            # 每一个 token 位置对应的 hidden state，用于后续输出 prompt logprobs。
-            # input_embdings 本身已经是本次新增的 token（不含已缓存前缀），
-            # 仅在 chunked prefill 的 padding 场景下会多出行，padding 部分会在
-            # basemodel._create_unpad_prefill_model_output 中按实际 token 数量裁剪掉。
-            if infer_state.return_all_prompt_logics:
-                infer_state.prompt_logics = input_embdings
-            return last_input, batch_size
-
+        batch_size = infer_state.batch_size
         if not infer_state.is_prefill:
-            batch_size = infer_state.batch_size
             return input_embdings[-batch_size:, :], batch_size
 
-        assert False, "Error State"
+        # gen_prefill_params 已经累计了未缓存部分的查询长度。
+        # 这里直接使用原始偏移，保留计算图的填充段。
+        last_index = infer_state.b1_cu_q_seq_len[1:].long() - 1
+        if not infer_state.is_token_healing and infer_state.return_all_prompt_logics:
+            infer_state.prompt_logics = input_embdings
+        return input_embdings[last_index], batch_size
 
     def _token_forward(
         self, input_embdings: torch.Tensor, infer_state: LlamaInferStateInfo, layer_weight: LlamaPreAndPostLayerWeight
@@ -100,8 +74,14 @@ class LlamaPostLayerInfer(PostLayerInferTpl):
 
         vocab_size = layer_weight.lm_head_weight_.vocab_size
         maca_prefill = infer_state.is_prefill and infer_state.platform_backend.name == "maca"
-        if self.tp_world_size_ == 1:
+        if self.tp_world_size_ == 1 or (self.keep_decode_logits_sharded and not infer_state.is_prefill):
             gather_data = logic_batch
+            vocab_size = logic_batch.shape[0]
+        elif is_corex() and vocab_size % self.tp_world_size_ == 0 and logic_batch.is_contiguous():
+            # 词表分片大小相同时，可直接将结果收集到最终缓冲区，
+            # 省去构造输出视图列表和逐卡拷贝。
+            gather_data = self.alloc_tensor((vocab_size, token_num), dtype=hidden.dtype, device=hidden.device)
+            all_gather_into_tensor(gather_data, logic_batch, group=infer_state.dist_group)
         else:
             gather_data = self.alloc_tensor((vocab_size, token_num), dtype=hidden.dtype, device=hidden.device)
             # 词表均分时在当前流汇总，避免跨流等待。

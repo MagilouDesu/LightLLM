@@ -7,7 +7,7 @@
 # the following copyright notice:
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 # ruff: noqa: E501
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -24,6 +24,7 @@ def prepare_lens(cu_seqlens: torch.LongTensor) -> torch.LongTensor:
 @dataclass
 class _ChunkLayout:
     lengths: tuple[int, ...] | None = None
+    indices: dict[int, torch.Tensor] = field(default_factory=dict)
 
 
 @tensor_cache
@@ -32,8 +33,21 @@ def chunk_layout(cu_seqlens: torch.LongTensor) -> _ChunkLayout:
     return _ChunkLayout()
 
 
-@tensor_cache
-def prepare_chunk_indices(cu_seqlens: torch.LongTensor, chunk_size: int) -> torch.LongTensor:
+def prepare_chunk_indices(cu_seqlens: torch.Tensor, chunk_size: int, lengths_cpu=None) -> torch.Tensor:
+    layout = chunk_layout(cu_seqlens)
+    cache = layout.indices
+    if chunk_size not in cache:
+        if lengths_cpu is None:
+            cache[chunk_size] = _build_chunk_indices(cu_seqlens, chunk_size, layout.lengths)
+        else:
+            # 调度器已提供各段长度，无需回读设备端的分块总数。
+            pairs = [(i, j) for i, n in enumerate(lengths_cpu) for j in range(triton.cdiv(n, chunk_size))]
+            indices = torch.tensor(pairs, dtype=cu_seqlens.dtype, device="cpu", pin_memory=True).view(-1, 2)
+            cache[chunk_size] = indices.to(cu_seqlens.device, non_blocking=True)
+    return cache[chunk_size]
+
+
+def _build_chunk_indices(cu_seqlens: torch.Tensor, chunk_size: int, lengths: tuple[int, ...] | None) -> torch.Tensor:
     lens = prepare_lens(cu_seqlens)
     n_chunks = torch.div(lens + (chunk_size - 1), chunk_size, rounding_mode="floor")
     device = cu_seqlens.device
@@ -46,7 +60,6 @@ def prepare_chunk_indices(cu_seqlens: torch.LongTensor, chunk_size: int) -> torc
     offsets[0] = 0
     torch.cumsum(n_chunks, dim=0, out=offsets[1:])
 
-    lengths = chunk_layout(cu_seqlens).lengths
     if lengths is None:
         total = int(offsets[-1].item())
     else:

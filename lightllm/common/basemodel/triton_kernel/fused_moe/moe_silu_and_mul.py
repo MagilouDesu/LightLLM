@@ -14,7 +14,7 @@ logger = init_logger(__name__)
 _flashinfer_silu_and_mul = False  # False = not loaded, None = unavailable, else the function
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["size_m"])
 def _silu_and_mul_kernel_fast(
     input_ptr,
     output_ptr,
