@@ -124,6 +124,50 @@ def test_single_rank_hint(hint, confirmed, expected):
     assert calls == expected
 
 
+@pytest.mark.parametrize("prefill", [False, True])
+def test_graph_refresh_skips_aliases_before_runtime_copy(prefill):
+    from unittest.mock import Mock
+    from lightllm.common.basemodel.infer_struct import InferStateInfo
+
+    runtime = Mock()
+    state = object.__new__(InferStateInfo)
+    state.platform_backend = SimpleNamespace(runtime=runtime)
+    state.b_seq_len = torch.zeros(2)
+    state.b_kv_seq_len = state.b_seq_len
+    state.b_q_start_loc = torch.zeros(2)
+    state.b_kv_start_loc = torch.zeros(2)
+    source = SimpleNamespace(
+        b_seq_len=torch.ones(2),
+        b_kv_seq_len=torch.ones(2),
+        b_q_start_loc=torch.ones(2),
+        b_kv_start_loc=torch.ones(2),
+    )
+    state._copy_graph_tensors(source, prefill=prefill)
+    runtime.copy_tensors.assert_called_once()
+    destinations, sources = runtime.copy_tensors.call_args.args
+    offset = "b_kv_start_loc" if prefill else "b_q_start_loc"
+    assert len(destinations) == len(sources) == 2
+    assert destinations[0] is state.b_seq_len and sources[0] is source.b_seq_len
+    assert destinations[1] is getattr(state, offset) and sources[1] is getattr(source, offset)
+
+
+def test_mtp_dispatch_uses_hidden_when_token_columns_are_absent(monkeypatch):
+    from unittest.mock import Mock
+    from lightllm.common.basemodel.triton_kernel import select_mtp_rows
+    from lightllm.server.router.model_infer.mtp_speculative import row_ops
+
+    hidden = torch.ones(3, 4)
+    runtime = SimpleNamespace(is_device_tensor=lambda value: value is hidden)
+    monkeypatch.setattr(row_ops, "get_backend", lambda: SimpleNamespace(runtime=runtime))
+    kernel = Mock()
+    monkeypatch.setattr(select_mtp_rows, "select_accepted_tail_rows", kernel)
+    result = row_ops.select_accepted_tail_rows(
+        torch.tensor([0]), torch.tensor([2]), input_ids=None, b_mtp_index=None, hidden=hidden
+    )
+    assert result is kernel.return_value
+    assert kernel.call_args.kwargs["input_ids"] is None
+
+
 def test_vision_graph_shape_key_and_fallback(monkeypatch):
     from lightllm.models.minicpmv4_6 import visual
     from lightllm.common.basemodel.attention_vit.sdpa.fp import SdpaVitAttBackend

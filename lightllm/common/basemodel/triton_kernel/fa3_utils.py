@@ -37,7 +37,7 @@ def page_table_copy_kernel(
     tl.store(page_table_ptr + output_pos, mem_index, mask=mask)
 
 
-@triton.jit(do_not_specialize=["num_pages"])
+@triton.jit(do_not_specialize=["num_pages", "page_table_stride_0"])
 def paged_page_table_copy_kernel(
     page_table_ptr,
     req_to_token_indexs_ptr,

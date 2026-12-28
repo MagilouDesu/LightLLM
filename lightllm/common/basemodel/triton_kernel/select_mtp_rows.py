@@ -9,10 +9,10 @@ import triton.language as tl
 
 
 class SelectedMtpRows(NamedTuple):
-    input_ids: torch.Tensor
+    input_ids: torch.Tensor | None
     hidden: torch.Tensor
     b_req_idx: torch.Tensor
-    b_mtp_index: torch.Tensor
+    b_mtp_index: torch.Tensor | None
     b_seq_len: torch.Tensor
     mem_indexes: torch.Tensor
     b_shared_seq_len: torch.Tensor
@@ -61,9 +61,11 @@ def _select_accepted_tail_rows_kernel(
     out_row = tl.program_id(0)
     src_row = tl.load(b_req_mtp_start_loc + out_row) + tl.load(accept_len + out_row) - 1
 
-    tl.store(out_input_ids + out_row, tl.load(input_ids + src_row * input_ids_stride))
+    if input_ids is not None:
+        tl.store(out_input_ids + out_row, tl.load(input_ids + src_row * input_ids_stride))
     tl.store(out_b_req_idx + out_row, tl.load(b_req_idx + src_row * b_req_idx_stride))
-    tl.store(out_b_mtp_index + out_row, tl.load(b_mtp_index + src_row * b_mtp_index_stride))
+    if b_mtp_index is not None:
+        tl.store(out_b_mtp_index + out_row, tl.load(b_mtp_index + src_row * b_mtp_index_stride))
     tl.store(out_b_seq_len + out_row, tl.load(b_seq_len + src_row * b_seq_len_stride))
     tl.store(out_mem_indexes + out_row, tl.load(mem_indexes + src_row * mem_indexes_stride))
     tl.store(
@@ -95,30 +97,36 @@ def _select_accepted_tail_rows_kernel(
         )
 
 
+def _optional_column(tensor, req_num):
+    if tensor is None:
+        return None, 0
+    return tensor.new_empty((req_num,)), tensor.stride(0)
+
+
 @torch.no_grad()
 def select_accepted_tail_rows(
     b_req_mtp_start_loc: torch.Tensor,
     accept_len: torch.Tensor,
-    input_ids: torch.Tensor,
+    input_ids: torch.Tensor | None,
     hidden: torch.Tensor,
     b_req_idx: torch.Tensor,
-    b_mtp_index: torch.Tensor,
+    b_mtp_index: torch.Tensor | None,
     b_seq_len: torch.Tensor,
     mem_indexes: torch.Tensor,
     b_shared_seq_len: torch.Tensor,
     b_shared_radix_node_id: torch.Tensor,
     b_position_delta: torch.Tensor,
 ) -> SelectedMtpRows:
-    """Select one accepted-tail row per request in a single CUDA kernel."""
+    """选取每个请求最后接受的行。草稿模型会替换的 token 字段可传入 None。"""
 
     req_num = b_req_mtp_start_loc.shape[0]
-    assert get_backend().runtime.is_device_tensor(input_ids)
-    assert hidden.ndim == 2 and hidden.shape[0] == input_ids.shape[0]
-    assert hidden.shape[1] > 0
+    assert get_backend().runtime.is_device_tensor(hidden)
+    assert hidden.ndim == 2 and hidden.shape[1] > 0
+    assert input_ids is None or hidden.shape[0] == input_ids.shape[0]
     tensors = (
         b_req_mtp_start_loc,
         accept_len,
-        hidden,
+        input_ids,
         b_req_idx,
         b_mtp_index,
         b_seq_len,
@@ -127,15 +135,15 @@ def select_accepted_tail_rows(
         b_shared_radix_node_id,
         b_position_delta,
     )
-    assert all(
-        get_backend().runtime.is_device_tensor(tensor) and tensor.device == input_ids.device for tensor in tensors
-    )
+    assert all(tensor.device == hidden.device for tensor in tensors if tensor is not None)
 
+    out_input_ids, input_ids_stride = _optional_column(input_ids, req_num)
+    out_b_mtp_index, b_mtp_index_stride = _optional_column(b_mtp_index, req_num)
     selected = SelectedMtpRows(
-        input_ids=input_ids.new_empty((req_num,)),
+        input_ids=out_input_ids,
         hidden=hidden.new_empty((req_num, hidden.shape[1])),
         b_req_idx=b_req_idx.new_empty((req_num,)),
-        b_mtp_index=b_mtp_index.new_empty((req_num,)),
+        b_mtp_index=out_b_mtp_index,
         b_seq_len=b_seq_len.new_empty((req_num,)),
         mem_indexes=mem_indexes.new_empty((req_num,)),
         b_shared_seq_len=b_shared_seq_len.new_empty((req_num,)),
@@ -152,14 +160,14 @@ def select_accepted_tail_rows(
         b_req_mtp_start_loc=b_req_mtp_start_loc,
         accept_len=accept_len,
         input_ids=input_ids,
-        input_ids_stride=input_ids.stride(0),
+        input_ids_stride=input_ids_stride,
         hidden=hidden,
         hidden_stride_0=hidden.stride(0),
         hidden_stride_1=hidden.stride(1),
         b_req_idx=b_req_idx,
         b_req_idx_stride=b_req_idx.stride(0),
         b_mtp_index=b_mtp_index,
-        b_mtp_index_stride=b_mtp_index.stride(0),
+        b_mtp_index_stride=b_mtp_index_stride,
         b_seq_len=b_seq_len,
         b_seq_len_stride=b_seq_len.stride(0),
         mem_indexes=mem_indexes,

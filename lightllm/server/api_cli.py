@@ -689,9 +689,10 @@ def add_cli_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--expert_dtype",
         type=str,
         default=None,
-        choices=["fp8", "fp4"],
-        help="""Expert quantization dtype for EP MoE. Supported values are
-            fp8 and fp4. Note that fp4 is only supported on SM100 GPUs.""",
+        choices=["fp8", "fp4", "int8", "bf16"],
+        help="""Override fused MoE expert quantization for the main and draft models.
+            For unquantized checkpoints, int8 selects W8A8 and bf16 keeps BF16 weights.
+            EP MoE supports fp8 and fp4 only.""",
     )
     parser.add_argument(
         "--vit_quant_type",

@@ -174,3 +174,34 @@ def test_rms_norm(M, N, dtype, eps=1e-5, device="cuda"):
     print("max delta:", torch.max(torch.abs(y_tri - y_ref)))
     assert torch.allclose(y_tri, y_ref, atol=1e-2, rtol=0)
     return
+
+
+@triton.jit
+def _grouped_gemma_rmsnorm(
+    input_ptr,
+    norm_weight_ptr,
+    output_ptr,
+    HIDDEN_SIZE: tl.constexpr,
+    NUM_STREAMS: tl.constexpr,
+    RMS_NORM_EPS: tl.constexpr,
+    BLOCK_HIDDEN: tl.constexpr,
+):
+    row = tl.program_id(0)
+    branch = tl.program_id(1)
+    col = tl.arange(0, BLOCK_HIDDEN)
+    offset = row * NUM_STREAMS * HIDDEN_SIZE + branch * HIDDEN_SIZE + col
+    x = tl.load(input_ptr + offset, col < HIDDEN_SIZE, other=0).to(tl.float32)
+    weight = tl.load(norm_weight_ptr + branch * HIDDEN_SIZE + col, col < HIDDEN_SIZE, other=0).to(tl.float32)
+    inv = tl.rsqrt(tl.sum(x * x, 0) / HIDDEN_SIZE + RMS_NORM_EPS)
+    tl.store(output_ptr + offset, (x * inv) * (1.0 + weight), col < HIDDEN_SIZE)
+
+
+def grouped_gemma_rmsnorm(x: torch.Tensor, weight: torch.Tensor, branches: int, eps: float) -> torch.Tensor:
+    output = torch.empty_like(x)
+    rows = x.numel() // x.shape[-1]
+    dim = x.shape[-1] // branches
+    if rows:
+        _grouped_gemma_rmsnorm[(rows, branches)](
+            x, weight, output, dim, branches, eps, triton.next_power_of_2(dim)
+        )
+    return output

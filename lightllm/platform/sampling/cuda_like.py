@@ -115,5 +115,18 @@ def top_p_top_k_sample(
     top_ps: torch.Tensor,
     top_ks: torch.Tensor,
     generators: List[Optional[torch.Generator]] | None = None,
+    max_top_k: int | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     return top_p_top_k_sample_sglang_kernel(probs=probs, top_ps=top_ps, top_ks=top_ks, generators=generators)
+
+
+@register_sampling_op("cuda_like")
+def greedy_sample(
+    *, logits: torch.Tensor, return_logprobs: bool
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    indices = torch.argmax(logits, dim=-1)
+    if not return_logprobs:
+        return indices, None
+    probs = torch.softmax(logits, dim=-1)
+    selected = probs.gather(-1, indices.unsqueeze(-1))
+    return indices, selected.squeeze(-1).log()

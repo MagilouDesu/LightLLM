@@ -5,7 +5,6 @@ from typing import Any, Optional, ContextManager, Tuple, Union
 
 
 class BackendRuntime(ABC):
-    fuse_decode_params = False
     fast_greedy = False
     pin_decode_metadata = False
 

@@ -8,7 +8,7 @@ import math
 import torch.nn.functional as F
 
 from lightllm.platform import get_backend
-from lightllm.utils.device_utils import is_tesla, is_maca
+from lightllm.utils.device_utils import is_corex, is_maca, is_tesla
 
 
 def _prefill_block_m(head_dim: int | None = None) -> int:
@@ -635,7 +635,7 @@ def _fwd_kernel_contiguous_kv_gqa(
 
 
 def _use_corex_contiguous_kv_gqa(q, k, head_dim):
-    if get_backend().name != "corex" or head_dim != 256:
+    if not is_corex() or head_dim != 256:
         return False
     kv_group_num = q.shape[1] // k.shape[1]
     return kv_group_num >= 2 and kv_group_num % 2 == 0

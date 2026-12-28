@@ -13,7 +13,6 @@ from lightllm.utils.envs_utils import get_diverse_max_batch_shared_group_size
 def _fwd_kernel_build_mtp_shared_group_markers(
     b_req_idx,
     b_mark_mtp_shared_group,
-    batch_size,
     hold_req_id,
     MAX_GROUP_SIZE: tl.constexpr,
     SCAN_BLOCK_SIZE: tl.constexpr,
@@ -23,7 +22,7 @@ def _fwd_kernel_build_mtp_shared_group_markers(
 
     # HOLD rows never participate in request grouping. Each one directly forms
     # an independent one-row group, even when multiple HOLD rows are adjacent.
-    has_next_row = current_row + 1 < batch_size
+    has_next_row = current_row + 1 < tl.num_programs(0)
     next_req_idx = tl.load(
         b_req_idx + current_row + 1,
         mask=has_next_row,
@@ -85,10 +84,9 @@ def build_mtp_shared_group_markers(b_req_idx: torch.Tensor, hold_req_id: int) ->
     _fwd_kernel_build_mtp_shared_group_markers[(batch_size,)](
         b_req_idx=b_req_idx,
         b_mark_mtp_shared_group=b_mark_mtp_shared_group,
-        batch_size=batch_size,
         hold_req_id=hold_req_id,
         MAX_GROUP_SIZE=max_group_size,
-        SCAN_BLOCK_SIZE=triton.next_power_of_2(batch_size),
+        SCAN_BLOCK_SIZE=max(32, triton.next_power_of_2(batch_size)),
         num_warps=8,
         num_stages=1,
     )
@@ -104,6 +102,8 @@ def _fwd_kernel_mtp_verify(
     b_req_mtp_start_loc,
     b_req_idx,
     accepted_index,
+    b_mtp_index,
+    req_to_mtp_state_index,
     verify_batch_size,
     STRIDE_TOKEN: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
@@ -135,8 +135,13 @@ def _fwd_kernel_mtp_verify(
     first_mismatch_pos = tl.min(mismatch_positions)
     accept_len = first_mismatch_pos + 1
     tl.store(mtp_accept_len + cur_index, accept_len)
-    accpeted_index = tl.where((offset < accept_len), 1, 0)
-    tl.store(accepted_index + req_offset, accpeted_index, mask=offset < req_mtp_num)
+    accepted = offset < accept_len
+    tl.store(accepted_index + req_offset, accepted.to(tl.int32), mask=offset < req_mtp_num)
+    if req_to_mtp_state_index is not None:
+        # 动态验证可能跳过部分草稿位置，因此要读取实际接受的草稿索引，
+        # 不能用批次中的连续行数推算。
+        indices = tl.load(b_mtp_index + req_offset, accepted & (offset < req_mtp_num), -1)
+        tl.store(req_to_mtp_state_index + cur_req_idx, tl.max(indices, 0))
     return
 
 
@@ -145,6 +150,9 @@ def mtp_verify(
     b_req_mtp_start_loc: torch.Tensor,
     new_next_token_ids: torch.Tensor,
     b_req_idx: torch.Tensor,
+    *,
+    b_mtp_index: Optional[torch.Tensor] = None,
+    req_to_mtp_state_index: Optional[torch.Tensor] = None,
 ):
     """
     This function is used to verify the accept_len.
@@ -153,6 +161,8 @@ def mtp_verify(
         b_req_mtp_start_loc: (num_reqs,)
         new_next_token_ids: (verify_batch_size,)
         b_req_idx: (verify_batch_size,)
+        b_mtp_index: (verify_batch_size,) 线性注意力使用的逐行草稿位置。
+        req_to_mtp_state_index: 可选的请求状态槽位表，原地更新为各请求最后接受的位置。
     Returns:
         mtp_accept_len: (num_reqs,)
         accepted_index: (verify_batch_size,)
@@ -164,6 +174,8 @@ def mtp_verify(
     num_reqs = b_req_mtp_start_loc.shape[0]
     verify_batch_size = b_req_idx.shape[0]
     assert new_next_token_ids.shape == b_req_idx.shape
+    if req_to_mtp_state_index is not None:
+        assert b_mtp_index is not None and b_mtp_index.shape == b_req_idx.shape
     mtp_accept_len = torch.empty((num_reqs,), dtype=torch.int32, device=req_to_next_token_ids.device)
     accepted_index = torch.empty((verify_batch_size,), dtype=torch.int32, device=req_to_next_token_ids.device)
 
@@ -177,6 +189,8 @@ def mtp_verify(
         b_req_mtp_start_loc=b_req_mtp_start_loc,
         b_req_idx=b_req_idx,
         accepted_index=accepted_index,
+        b_mtp_index=b_mtp_index,
+        req_to_mtp_state_index=req_to_mtp_state_index,
         verify_batch_size=verify_batch_size,
         STRIDE_TOKEN=req_to_next_token_ids.stride(1),
         BLOCK_SIZE=BLOCK_SIZE,
@@ -308,7 +322,7 @@ def mtp_scatter_next_token_ids(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["batch_size"])
 def _fwd_kernel_gen_b_req_mtp_start_loc(
     b_mtp_index,
     b_req_mtp_start_loc,
@@ -325,8 +339,9 @@ def _fwd_kernel_gen_b_req_mtp_start_loc(
 
 def gen_b_req_mtp_start_loc(b_mtp_index: torch.Tensor, num_reqs: int):
     b_req_mtp_start_loc = torch.empty((num_reqs,), dtype=torch.int32, device=b_mtp_index.device)
-    block_size = triton.next_power_of_2(b_mtp_index.shape[0])
     batch_size = b_mtp_index.shape[0]
+    # 一次带掩码的扫描最多覆盖 64 个请求，每个请求有 4 个验证行。
+    block_size = max(256, triton.next_power_of_2(batch_size))
     grid = (1,)
     _fwd_kernel_gen_b_req_mtp_start_loc[grid](
         b_mtp_index=b_mtp_index,
@@ -336,77 +351,6 @@ def gen_b_req_mtp_start_loc(b_mtp_index: torch.Tensor, num_reqs: int):
         num_warps=8,
     )
     return b_req_mtp_start_loc
-
-
-@triton.jit(do_not_specialize=["req_mtp_all_num"])
-def _fwd_kernel_linear_att_mtp_state_index_update(
-    req_to_mtp_state_index,
-    b_req_mtp_start_loc,
-    b_req_idx,
-    b_mtp_index,
-    accepted_index,
-    req_mtp_all_num,
-    BLOCK_SIZE: tl.constexpr,
-):
-    cur_index = tl.program_id(0)
-    req_nums = tl.num_programs(axis=0)
-
-    req_start_loc = tl.load(b_req_mtp_start_loc + cur_index)
-    req_start_end = tl.load(b_req_mtp_start_loc + cur_index + 1, mask=cur_index + 1 < req_nums, other=req_mtp_all_num)
-    req_mtp_num = req_start_end - req_start_loc
-    cur_req_idx = tl.load(b_req_idx + req_start_loc)
-
-    offset = tl.arange(0, BLOCK_SIZE)
-    req_offset = req_start_loc + offset
-
-    cur_mtp_index = tl.load(b_mtp_index + req_offset, mask=offset < req_mtp_num, other=-1)
-    cur_accepted = tl.load(accepted_index + req_offset, mask=offset < req_mtp_num, other=0)
-
-    valid_mtp_index = tl.where(cur_accepted == 1, cur_mtp_index, -1)
-    max_mtp_index = tl.max(valid_mtp_index, axis=0)
-
-    tl.store(req_to_mtp_state_index + cur_req_idx, max_mtp_index)
-    return
-
-
-def linear_att_mtp_state_index_update(
-    req_to_mtp_state_index: torch.Tensor,
-    b_req_mtp_start_loc: torch.Tensor,
-    b_req_idx: torch.Tensor,
-    b_mtp_index: torch.Tensor,
-    accepted_index: torch.Tensor,
-    verify_width: int,
-):
-    """
-    Update req_to_mtp_state_index with the max b_mtp_index among accepted tokens per request.
-    Args:
-        req_to_mtp_state_index: (max_req_num + 1,)
-        b_req_mtp_start_loc: (num_reqs,)
-        b_req_idx: (batch_size,)
-        b_mtp_index: (batch_size,)
-        accepted_index: (batch_size,), 1 means accepted, 0 means not accepted.
-        verify_width: maximum verify width per request, including the target row.
-    """
-    BLOCK_SIZE = 16
-    assert verify_width <= BLOCK_SIZE, f"verify_width must be less than {BLOCK_SIZE}"
-    num_reqs = b_req_mtp_start_loc.shape[0]
-    req_mtp_all_num = b_req_idx.shape[0]
-
-    assert len(b_req_idx) == len(b_mtp_index) == len(accepted_index)
-
-    grid = (num_reqs,)
-    num_warps = 1
-    _fwd_kernel_linear_att_mtp_state_index_update[grid](
-        req_to_mtp_state_index=req_to_mtp_state_index,
-        b_req_mtp_start_loc=b_req_mtp_start_loc,
-        b_req_idx=b_req_idx,
-        b_mtp_index=b_mtp_index,
-        accepted_index=accepted_index,
-        req_mtp_all_num=req_mtp_all_num,
-        BLOCK_SIZE=BLOCK_SIZE,
-        num_warps=num_warps,
-        num_stages=1,
-    )
 
 
 def test_mtp_verify():

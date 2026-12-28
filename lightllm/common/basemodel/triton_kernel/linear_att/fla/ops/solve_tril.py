@@ -290,6 +290,8 @@ def merge_16x16_to_64x64_inverse_kernel(
             tl.load(cu_seqlens + i_n + 1).to(tl.int32),
         )
         T = eos - bos
+        if i_t * BT >= T:
+            return
     else:
         bos, eos = i_b * T, i_b * T + T
 

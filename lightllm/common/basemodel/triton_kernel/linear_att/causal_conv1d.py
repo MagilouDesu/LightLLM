@@ -275,6 +275,7 @@ def _causal_conv1d_varlen_kernel(
     o_ptr,
     state_ptr,
     qsl_ptr,
+    chunk_indices,
     cache_ptr,
     has_init_ptr,
     pad_slot_id,
@@ -291,6 +292,11 @@ def _causal_conv1d_varlen_kernel(
     seq = tl.program_id(0)
     tile_t = tl.program_id(1)
     tile_d = tl.program_id(2)
+    if chunk_indices is not None:
+        # 每个 GDN 分块覆盖 64 个 token，卷积按块内的时间片并行。
+        chunk = seq
+        seq = tl.load(chunk_indices + chunk * 2).to(tl.int32)
+        tile_t += tl.load(chunk_indices + chunk * 2 + 1).to(tl.int32) * (64 // BLOCK_T)
     start = tl.load(qsl_ptr + seq).to(tl.int32)
     end = tl.load(qsl_ptr + seq + 1).to(tl.int32)
     seqlen = end - start
@@ -434,6 +440,7 @@ def _causal_conv1d_fn_triton(
     conv_states: torch.Tensor,
     pad_slot_id: int,
     max_q_seq_len: Optional[int] = None,
+    chunk_indices: Optional[torch.Tensor] = None,
     run_config=None,
 ) -> torch.Tensor:
     dim = x.shape[0]
@@ -447,13 +454,16 @@ def _causal_conv1d_fn_triton(
 
     out = torch.empty_like(x)
 
-    # 捕图后各请求长度可变，按总长度保留足够的时间块。
-    time_tokens = total
-    if nseq > 1 and not torch.cuda.is_current_stream_capturing():
-        if max_q_seq_len is not None:
-            time_tokens = max_q_seq_len
-        elif total >= 8192:
-            time_tokens = int((query_start_loc[1:] - query_start_loc[:-1]).max().item())
+    if chunk_indices is not None:
+        nseq, time_tokens = len(chunk_indices), 64
+    else:
+        # 捕图后各请求长度可变，按总长度保留足够的时间块。
+        time_tokens = total
+        if nseq > 1 and not torch.cuda.is_current_stream_capturing():
+            if max_q_seq_len is not None:
+                time_tokens = max_q_seq_len
+            elif total >= 8192:
+                time_tokens = int((query_start_loc[1:] - query_start_loc[:-1]).max().item())
     grid = (
         nseq,
         triton.cdiv(max(time_tokens, 0), _TRITON_CONV_BLOCK_T),
@@ -466,6 +476,7 @@ def _causal_conv1d_fn_triton(
         out,
         conv_states,
         query_start_loc,
+        chunk_indices,
         cache_indices,
         has_initial_state,
         pad_slot_id,
@@ -495,6 +506,7 @@ def causal_conv1d_fn(
     activation: Optional[str] = "silu",
     pad_slot_id: int = -1,
     max_q_seq_len: Optional[int] = None,
+    chunk_indices: Optional[torch.Tensor] = None,
     **kwargs,
 ):
     """
@@ -547,6 +559,7 @@ def causal_conv1d_fn(
         activation,
         pad_slot_id,
         max_q_seq_len=max_q_seq_len,
+        **({"chunk_indices": chunk_indices} if chunk_indices is not None else {}),
     )
 
 
@@ -561,6 +574,7 @@ def _causal_conv1d_fn_default(
     activation,
     pad_slot_id,
     max_q_seq_len=None,
+    chunk_indices=None,
 ):
     fwd, _ = _get_sgl_ops()
     if fwd is None and _triton_varlen_supported(
@@ -576,6 +590,7 @@ def _causal_conv1d_fn_default(
             conv_states,
             pad_slot_id,
             max_q_seq_len=max_q_seq_len,
+            chunk_indices=chunk_indices,
         )
 
     if x.stride(-1) != 1:

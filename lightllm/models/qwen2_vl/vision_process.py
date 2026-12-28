@@ -169,9 +169,6 @@ class Qwen2VLImageProcessor(BaseImageProcessorFast):
     ) -> None:
         super().__init__(**kwargs)
 
-        self.platform_backend = get_backend()
-        self.target_device = get_target_device()
-
         self.size = size
         self.do_resize = do_resize
         self.resample = resample
@@ -249,11 +246,13 @@ class Qwen2VLImageProcessor(BaseImageProcessorFast):
 
     @torch.inference_mode()
     def preprocess(self, image) -> Tuple[torch.Tensor, torch.Tensor]:
+        # 共享内存预检查和分词进程只读取配置，实际处理图片时才查询后端和设备。
+        device = get_target_device()
         try:
-            return self._preprocess_bydevice(image, device=self.target_device)
+            return self._preprocess_bydevice(image, device=device)
         except Exception as e:
             logger.warning(f"Exception during image preprocessing on CUDA: {str(e)}")
-            self.platform_backend.runtime.current_stream().synchronize()
+            get_backend().runtime.current_stream().synchronize()
             return self._preprocess_bydevice(image, device="cpu")
 
     def _preprocess_bydevice(self, image, device) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -322,7 +321,7 @@ class Qwen2VLImageProcessor(BaseImageProcessorFast):
             grid_t = grid_t // self.temporal_patch_size
             grid_h, grid_w = resized_height // self.patch_size, resized_width // self.patch_size
 
-            if self.platform_backend.name in ("ascend", "mlu"):
+            if get_backend().name in ("ascend", "mlu"):
                 flatten_patches = _flatten_patches_qwen2vl_8d(
                     patches=patches,
                     batch_size=batch_size,

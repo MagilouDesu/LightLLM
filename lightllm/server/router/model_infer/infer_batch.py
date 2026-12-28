@@ -4,6 +4,7 @@ import torch.distributed as dist
 import numpy as np
 import collections
 import pickle
+from functools import cached_property
 
 from sortedcontainers import SortedDict
 from dataclasses import dataclass, field
@@ -374,7 +375,7 @@ class InferenceContext:
         if paused_reqs:
 
             for req in paused_reqs:
-                prefill_need_token_num = req.get_cur_total_len()
+                prefill_need_token_num = self.req_manager.get_page_aligned_mem_size(req.get_cur_total_len())
                 if prefill_need_token_num > can_alloc_token_num:
                     break
 
@@ -406,7 +407,7 @@ class InferenceContext:
         if self.state_prefix_cache is not None:
             for req in reqs:
                 self.state_prefix_cache.save(req)
-        if not self.is_linear_att_mixed_model:
+        if not self.is_linear_att_mixed_model or self.radix_cache is None:
             return
 
         # 大页对应的 linear att 的拷贝
@@ -417,6 +418,7 @@ class InferenceContext:
             if cur_input_len % big_page_token_num == 0 and cur_input_len <= req.linear_att_cache_len:
                 big_page_id = self.radix_cache.linear_att_big_page_buffers.alloc_one_state_cache()
                 assert big_page_id is not None
+                self.radix_cache.linear_att_big_page_buffers.save_histories(req.req_idx, big_page_id)
                 big_page_buffer_ids.append(big_page_id)
                 assert cur_input_len not in req.linear_att_len_to_big_page_id
                 req.linear_att_len_to_big_page_id[cur_input_len] = big_page_id
@@ -436,10 +438,9 @@ class InferenceContext:
                 b_req_idx=b_req_idx,
                 big_page_buffer_ids=big_page_buffer_ids,
                 gpu_conv_state=self.req_manager.req_to_conv_state.buffer,
-                gpu_ssm_state=self.req_manager.req_to_ssm_state.buffer,
+                gpu_ssm_state=self.req_manager.ssm_checkpoints,
                 cpu_kv_conv_state=self.radix_cache.linear_att_big_page_buffers.conv_state_cache.buffer,
                 cpu_kv_ssm_state=self.radix_cache.linear_att_big_page_buffers.ssm_state_cache.buffer,
-                mtp_step=self.args.mtp_step,
             )
 
         assert not self.args.disable_chunked_prefill, "chunked prefill mode must be enabled for linear att mixed model"
@@ -456,7 +457,6 @@ class InferenceContext:
                     )
                     if req.tail_linear_att_small_page_buffer_id is not None:
                         conv_src_idx = req.req_idx
-                        ssm_src_idx = req.req_idx * (self.args.mtp_step + 1)
                         if self.req_manager.linear_config.conv_state_feat_last():
                             committed = self.req_manager.linear_config.conv_kernel_size - 1
                             gpu_conv_state = self.req_manager.req_to_conv_state.buffer[
@@ -467,13 +467,14 @@ class InferenceContext:
                             gpu_conv_state = self.req_manager.req_to_conv_state.buffer[
                                 :, conv_src_idx, ..., :conv_cache_width
                             ]
-                        gpu_ssm_state = self.req_manager.req_to_ssm_state.buffer[:, ssm_src_idx, ...]
+                        gpu_ssm_state = self.req_manager.ssm_checkpoints[:, req.req_idx]
                         dst_buffer_idx = req.tail_linear_att_small_page_buffer_id
 
                         dst_conv_state, dst_ssm_state = self.radix_cache.linear_att_small_page_buffers.get_state_cache(
                             buffer_idx=dst_buffer_idx
                         )
                         # TODO 对于非连续对象调用 copy_ 效率并不高
+                        self.radix_cache.linear_att_small_page_buffers.save_histories(conv_src_idx, dst_buffer_idx)
                         dst_conv_state.copy_(gpu_conv_state, non_blocking=True)
                         dst_ssm_state.copy_(gpu_ssm_state, non_blocking=True)
         return
@@ -613,15 +614,18 @@ class InferReq:
 
         # mtp_step 用来记录一个请求 draft模型每步需要生成的token数量
         # 正常模式下，这个值为0，在 mtp 模式下，这个值为 draft 模型每步需要生成的token数量
-        self.mtp_step: int = get_env_start_args().mtp_step
-        if self.mtp_step > 0:
+        self.mtp_step: int = self.args.mtp_step
+        self.page_size = get_page_size()
+        if self.page_size > 1 and self.args.mtp_mode in ("eagle_with_att", "eagle3"):
+            self.decode_need_token_num = self._paged_eagle_decode_need_token_num
+        elif self.mtp_step > 0:
             self.decode_need_token_num = self._mtp_decode_need_token_num
         else:
             self.decode_need_token_num = self._normal_decode_need_token_num
 
-        if g_infer_context.is_linear_att_mixed_model:
+        # 只有需要保存线性注意力状态时，才按缓存页边界切分。
+        if g_infer_context.is_linear_att_mixed_model and g_infer_context.radix_cache is not None:
             self.get_chuncked_input_token_len = self.get_chuncked_input_token_len_for_linear_att
-            self.get_chuncked_input_token_ids = self.get_chuncked_input_token_ids_for_linear_att
 
         self._init_all_state()
         cache = g_infer_context.state_prefix_cache
@@ -745,7 +749,8 @@ class InferReq:
             input_token_ids = self.shm_req.shm_prompt_ids.arr[0 : self.get_cur_total_len()]
             key = torch.tensor(input_token_ids[0:match_tokens], dtype=torch.int64, device="cpu")
             assert len(key) == len(linear_hash_list) * linear_att_hash_page_size
-            share_node, kv_len, value_tensor = g_infer_context.radix_cache.match_prefix(
+            radix_cache = g_infer_context.radix_cache
+            share_node, kv_len, value_tensor = radix_cache.match_prefix(
                 key, block_hashs=linear_hash_list, update_refs=True
             )
             if share_node is not None:
@@ -760,8 +765,8 @@ class InferReq:
                     self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
                     assert self.tail_linear_att_small_page_buffer_id is None
                     # 恢复linear att 状态
-                    g_infer_context.req_manager.copy_big_page_buffer_to_linear_att_state(
-                        big_page_buffer_idx=share_node.big_page_buffer_idx, req=self
+                    g_infer_context.req_manager.restore_linear_att_state(
+                        self, radix_cache.linear_att_big_page_buffers, share_node.big_page_buffer_idx
                     )
                 else:
                     # 启用大页时，只有完整命中且页对齐的小页才能直接复用。
@@ -774,9 +779,8 @@ class InferReq:
                         g_infer_context.req_manager.req_to_token_indexs[self.req_idx, :kv_len] = value_tensor
                         self.cur_kv_len = int(kv_len)
                         self.shm_req.prompt_cache_len = self.cur_kv_len
-                        g_infer_context.req_manager.copy_small_page_buffer_to_linear_att_state(
-                            req=self,
-                            linear_att_small_page_buffers=g_infer_context.radix_cache.linear_att_small_page_buffers,
+                        g_infer_context.req_manager.restore_linear_att_state(
+                            self, radix_cache.linear_att_small_page_buffers, share_node.small_page_buffer_idx
                         )
                     else:
                         # 如果 大页本质是被启用的，则需要使用小页的匹配结果, 将小页的kv 复制到的新申请的kv位置，同时释放
@@ -784,7 +788,6 @@ class InferReq:
                         shared_kv_len = share_node.node_prefix_total_len
                         cur_big_page_tokens = (shared_kv_len // big_page_token_num) * big_page_token_num
                         need_tokens = shared_kv_len - cur_big_page_tokens
-                        radix_cache = g_infer_context.radix_cache
                         if g_infer_context.get_can_alloc_token_num() > need_tokens:
                             # 有充足的token 容量时
                             radix_cache.free_radix_cache_to_get_enough_token(need_token_num=need_tokens)
@@ -797,24 +800,19 @@ class InferReq:
                             ] = tail_mems
 
                             # 将 对应的 value_tensors 中的 kv 数据 拷贝到 tail_mems 中对应的数据去
-                            radix_cache.mem_manager.operator.copy_mem_to_mem(
-                                value_tensor[cur_big_page_tokens:shared_kv_len], tail_mems
-                            )
+                            src_mems = value_tensor[cur_big_page_tokens:shared_kv_len]
+                            radix_cache.mem_manager.operator.copy_mem_to_mem(src_mems, tail_mems)
+                            g_infer_context.req_manager.copy_kv_slot_states(src_mems, tail_mems)
                             # 尾部 KV 换到新 mem 后，同步拷贝已捕获的 top-k prompt logprobs。
                             self.prompt_selected_logprobs.copy_capture_slots_if_needed(
-                                source_indexes=value_tensor[cur_big_page_tokens:shared_kv_len],
+                                source_indexes=src_mems,
                                 destination_indexes=tail_mems,
                             )
 
-                            self.shared_kv_node = share_node  # 只是为了保证 copy_small_page_buffer_to_linear_att_state 正确调用
-                            g_infer_context.req_manager.copy_small_page_buffer_to_linear_att_state(
-                                req=self,
-                                linear_att_small_page_buffers=g_infer_context.radix_cache.linear_att_small_page_buffers,
+                            g_infer_context.req_manager.restore_linear_att_state(
+                                self, radix_cache.linear_att_small_page_buffers, share_node.small_page_buffer_idx
                             )
-                            self.shared_kv_node = None
-
-                            big_page_shared_node = radix_cache.deref_to_first_big_page_node(node=share_node)
-                            self.shared_kv_node = big_page_shared_node
+                            self.shared_kv_node = radix_cache.deref_to_first_big_page_node(node=share_node)
                             self.cur_kv_len = int(shared_kv_len)  # 序列化问题, 该对象可能为numpy.int64，用 int(*)转换
                             self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
                         else:
@@ -833,8 +831,8 @@ class InferReq:
                                 self.shm_req.prompt_cache_len = self.cur_kv_len  # 记录 prompt cache 的命中长度
                                 assert self.tail_linear_att_small_page_buffer_id is None
                                 # 恢复linear att 状态
-                                g_infer_context.req_manager.copy_big_page_buffer_to_linear_att_state(
-                                    big_page_buffer_idx=share_node.big_page_buffer_idx, req=self
+                                g_infer_context.req_manager.restore_linear_att_state(
+                                    self, radix_cache.linear_att_big_page_buffers, share_node.big_page_buffer_idx
                                 )
 
         self.shm_req.shm_cur_kv_len = self.cur_kv_len
@@ -878,6 +876,20 @@ class InferReq:
     def get_radix_cache_shared_len(self):
         return 0 if self.shared_kv_node is None else self.shared_kv_node.node_prefix_total_len
 
+    @cached_property
+    def unpenalized_top_k(self) -> int:
+        """验证时需要通用惩罚或屏蔽逻辑的请求返回 0。输出约束由调用方提前分流。"""
+        param = self.sampling_param
+        shm = param.shm_param
+        if (
+            not self.need_out_token_id_statistics
+            and shm.min_new_tokens == 1
+            and shm.exponential_decay_length_penalty.item1 == 1.0
+            and not param.invalid_token_ids
+        ):
+            return shm.top_k
+        return 0
+
     def get_output_len(self):
         return self.cur_output_len
 
@@ -900,21 +912,6 @@ class InferReq:
 
     def get_chuncked_input_token_ids(self):
         return self.shm_req.shm_prompt_ids.arr[:self.get_chuncked_input_token_len()]
-
-    def get_chuncked_input_token_ids_for_linear_att(self):
-        big_page_token_num = self.args.linear_att_hash_page_size * self.args.linear_att_page_block_num
-
-        chunked_start = self.cur_kv_len
-        chunked_end = chunked_start + self.args.chunked_prefill_size
-        big_page_end = ((chunked_start // big_page_token_num) + 1) * big_page_token_num
-        total_end = self.get_cur_total_len()
-        end = min(total_end, chunked_end, big_page_end)
-
-        if chunked_start < self.linear_att_cache_len < end:
-            # linear att cache 对应需要存储的部分。
-            end = self.linear_att_cache_len
-
-        return self.shm_req.shm_prompt_ids.arr[0:end]
 
     def get_chuncked_input_token_len(self):
         chunked_start = self.cur_kv_len
@@ -1015,7 +1012,20 @@ class InferReq:
         raise NotImplementedError("error")
 
     def _normal_decode_need_token_num(self) -> int:
-        return 1
+        return self.page_size if self.cur_kv_len % self.page_size == 0 else 0
+
+    def _paged_eagle_decode_need_token_num(self) -> int:
+        # 主模型验证区间为 [start, end)，跨页时需要分配完整页。
+        page = self.page_size
+        start = self.cur_kv_len
+        end = start + self.mtp_step + 1
+        verify_pages = (end - 1) // page - (start - 1) // page
+        # 接受数至少为 1。递归草稿可能从 start + 1 到 end 中的任意位置开始，
+        # 且此时被拒绝的验证页还未释放。按可能跨越的最多页数预留临时空间。
+        steps = self.mtp_step - 1
+        boundaries = (end + steps - 1) // page - start // page
+        draft_pages = min(boundaries, (steps + page - 1) // page)
+        return (verify_pages + draft_pages) * page
 
     def _mtp_decode_need_token_num(self) -> int:
         return (1 + self.mtp_step) * 2

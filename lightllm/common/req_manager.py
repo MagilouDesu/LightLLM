@@ -8,9 +8,8 @@ from lightllm.common.linear_att_cache_manager.config_objs import LinearAttCacheC
 from lightllm.platform import get_backend
 from lightllm.utils.log_utils import init_logger
 from .kv_cache_mem_manager import MemoryManager
-from typing import List, Optional, TYPE_CHECKING
-from lightllm.common.basemodel.triton_kernel.gen_sampling_params import token_id_counter
-from lightllm.common.basemodel.triton_kernel.gen_sampling_params import update_req_to_token_id_counter
+from typing import List, Optional, TYPE_CHECKING, Union
+from lightllm.common.basemodel.triton_kernel.mtp_utils import gen_b_req_mtp_start_loc
 from lightllm.utils.envs_utils import get_env_start_args, get_page_size
 from lightllm.utils.config_utils import get_vocab_size
 from lightllm.server.router.model_infer.pin_mem_manager import g_pin_mem_manager
@@ -18,6 +17,7 @@ from lightllm.common.linear_att_cache_manager.layer_cache import LayerCache
 from lightllm.common.linear_att_cache_manager.linear_att_buffer_manager import LinearAttCacheManager
 
 if TYPE_CHECKING:
+    from lightllm.server.core.objs.start_args_type import StartArgs
     from lightllm.server.router.model_infer.infer_batch import InferReq
 
 logger = init_logger(__name__)
@@ -87,7 +87,15 @@ class ReqManager:
         return self.req_list.alloc()
 
     def calc_real_need_token_num(self, need_token_num, b_seq_len, b_ready_cache_len=None):
-        return max(need_token_num, self._get_need_paged_token_num(b_seq_len, b_ready_cache_len))
+        page_size = get_page_size()
+        if page_size == 1:
+            return need_token_num
+        if b_ready_cache_len is not None:
+            # 已分配的尾页仍可写入，不应为这些槽位淘汰前缀缓存。
+            pages = triton.cdiv(b_seq_len, page_size) - triton.cdiv(b_ready_cache_len, page_size)
+            return pages.sum() * page_size
+        # 解码只在页首分配新页，尾页内的验证和草稿 token 不占用额外容量。
+        return ((b_seq_len - 1) % page_size == 0).sum() * page_size
 
     def calc_last_mem_index_in_prefill(self, mem_indices, b_seq_len, b_ready_cache_len=None):
         b_token_len = b_seq_len
@@ -162,26 +170,40 @@ class ReqManager:
 
         return free_token_index
 
-    def _expand_by_page_size(self, b_token_len, page_size):
-        b_page_len = triton.cdiv(b_token_len, page_size)
-        need_pages_num = int(b_page_len.sum().item())
-        p_token_len = torch.full((need_pages_num,), page_size, dtype=b_token_len.dtype, device=b_token_len.device)
-        cumsum_pages = torch.cumsum(b_page_len, dim=0)
-        last_page_positions = cumsum_pages - 1
-        remainders = b_token_len - (b_page_len - 1) * page_size
-        p_token_len[last_page_positions] = remainders
-        return need_pages_num, p_token_len
+    def _alloc_prefill_pages(self, page_size, lengths, cached, last_slots):
+        # 单请求从页首开始写时，只有最后一页可能有空槽，直接截取分配结果。
+        if lengths.numel() == 1:
+            start = cached.item()
+            if start % page_size == 0:
+                size = lengths.item() - start
+                return self.mem_manager.alloc(triton.cdiv(size, page_size) * page_size)[:size]
+
+        # 每个请求占用的页区间包含尚未写满的旧尾页。首尾可以是同一页。
+        offsets = cached % page_size
+        page_counts = triton.cdiv(lengths, page_size) - cached // page_size
+        total = page_counts.sum().item()
+        ends = page_counts.cumsum(0)
+        limits = lengths.new_full((total,), page_size)
+        limits[ends - 1] = (lengths - 1) % page_size + 1
+        columns = torch.arange(page_size, dtype=lengths.dtype, device=lengths.device)
+        mask = columns < limits[:, None]
+        if not offsets.any():
+            return self.mem_manager.alloc(total * page_size).view(-1, page_size)[mask]
+
+        # 旧尾页只写剩余槽位，其余页按请求顺序一次分配。
+        starts = lengths.new_zeros(total)
+        starts[ends - page_counts] = offsets
+        reuse = starts != 0
+        bases = lengths.new_empty(total)
+        bases[reuse] = last_slots.cpu()[offsets != 0] + 1 - starts[reuse]
+        new_pages = total - reuse.sum().item()
+        bases[~reuse] = self.mem_manager.alloc(new_pages * page_size)[::page_size]
+        return (bases[:, None] + columns)[mask & (columns >= starts[:, None])]
 
     def _alloc_paged_mem_indices(self, page_size, b_seq_len, b_ready_cache_len, b_last_mem_index, b_req_idx):
         b_seq_len = b_seq_len.cpu()
         if b_ready_cache_len is not None:
-            b_ready_cache_len = b_ready_cache_len.cpu()
-            b_token_len = b_seq_len - b_ready_cache_len
-            total_pages_needed, p_token_len = self._expand_by_page_size(b_token_len, page_size)
-            paged_token_idxs = self.mem_manager.alloc(total_pages_needed * page_size)
-            pages = paged_token_idxs.view(-1, page_size)
-            mask = torch.arange(page_size, device=p_token_len.device) < p_token_len.unsqueeze(1)
-            return pages[mask]
+            return self._alloc_prefill_pages(page_size, b_seq_len, b_ready_cache_len.cpu(), b_last_mem_index)
 
         assert b_last_mem_index is not None
         b_last_mem_index = b_last_mem_index.cpu()
@@ -211,19 +233,6 @@ class ReqManager:
                 slots[index] = slots[index - 1] + 1
         return b_seq_len.new_tensor(slots)
 
-    def _get_need_paged_token_num(self, b_seq_len, b_ready_cache_len=None):
-        page_size = get_page_size()
-        if page_size == 1:
-            return 0
-
-        if b_ready_cache_len is not None:
-            need_tokens_array = b_seq_len - b_ready_cache_len
-            need_pages_array = triton.cdiv(need_tokens_array, page_size)
-            need_new_pages = need_pages_array.sum()
-        else:
-            need_new_pages = ((b_seq_len - 1) % page_size == 0).sum()
-        return need_new_pages * page_size
-
 
 class ReqSamplingParamsManager:
     """
@@ -249,6 +258,11 @@ class ReqSamplingParamsManager:
         self.req_to_frequency_penalty = torch.zeros(max_request_num + 1, dtype=torch.float32, device=self.target_device)
         self.req_to_repetition_penalty = torch.zeros(max_request_num + 1, dtype=torch.float32, device=self.target_device)
         self.mtp_verify_width = get_env_start_args().mtp_step + 1
+        if self.mtp_verify_width > 1:
+            self._full_mtp_starts = torch.arange(
+                0, (max_request_num + 1) * self.mtp_verify_width, self.mtp_verify_width,
+                dtype=torch.int32, device=self.target_device,
+            )
         self.req_to_next_token_ids = torch.zeros(
             (max_request_num + 1, self.mtp_verify_width),
             dtype=torch.int64,
@@ -285,6 +299,14 @@ class ReqSamplingParamsManager:
             self.req_to_out_token_id_counter = torch.zeros(
                 (max_request_num + 1, self.vocab_size), dtype=torch.int32, device="cpu", pin_memory=True
             )
+
+    def get_mtp_start_loc(self, b_mtp_index: torch.Tensor, num_reqs: int) -> torch.Tensor:
+        """仅供 MTP 解码调用，返回各请求在验证批次中的只读起始行偏移。"""
+        # 每个请求最多占用 mtp_verify_width 行。总行数达到上限时，说明所有请求都占满了验证宽度，
+        # 即使启用了动态验证，也可以复用预先计算的起始偏移。
+        if b_mtp_index.numel() == num_reqs * self.mtp_verify_width:
+            return self._full_mtp_starts[:num_reqs]
+        return gen_b_req_mtp_start_loc(b_mtp_index, num_reqs)
 
     def stage_next_token_ids_cpu(self, b_req_idx: torch.Tensor, reqs: Optional[List] = None) -> None:
         if self.req_to_next_token_ids_cpu is None:
@@ -368,6 +390,8 @@ class ReqSamplingParamsManager:
         else:
             self.req_to_out_token_id_counter[req.req_idx].fill_(0)
             if req.sampling_param.shm_param.input_penalty and req.need_out_token_id_statistics:
+                from lightllm.common.basemodel.triton_kernel.gen_sampling_params import token_id_counter
+
                 prompt_ids = g_pin_mem_manager.gen_from_list(
                     key="prompt_ids_for_penalty",
                     data=req.shm_req.get_prompt_ids_numpy(),
@@ -385,6 +409,8 @@ class ReqSamplingParamsManager:
     ):
         if self.penalty_counter_mode not in ["gpu_counter", "pin_mem_counter"]:
             return
+
+        from lightllm.common.basemodel.triton_kernel.gen_sampling_params import update_req_to_token_id_counter
 
         assert b_req_idx.device == next_token_ids.device, \
             f"b_req_idx.device ({b_req_idx.device}) != next_token_ids.device ({next_token_ids.device})"
@@ -441,10 +467,53 @@ class ReqSamplingParamsManager:
         )
 
 
+def _get_ssm_delta_shape(
+    args: "StartArgs", cfg: LinearAttCacheConfig, corex_compact_gdn: bool
+) -> Optional[tuple[int, ...]]:
+    # 只有普通服务的固定步数 EAGLE 验证使用独立增量。
+    if args.run_mode != "normal" or args.mtp_mode != "eagle_with_att" or args.mtp_dynamic_verify:
+        return None
+    if corex_compact_gdn:
+        from lightllm.common.basemodel.triton_kernel.linear_att.mtp_fused_recurrent import corex_ssm_delta_shape
+
+        return corex_ssm_delta_shape(args.mtp_step, cfg.conv_state_dtype, cfg.ssm_state_dtype, cfg.get_ssm_state_shape())
+    if args.hardware_platform == "maca":
+        from lightllm.common.basemodel.triton_kernel.linear_att.mtp_fused_recurrent import packed_ssm_delta_shape
+
+        return packed_ssm_delta_shape(
+            args.mtp_step + 1, cfg.ssm_state_dtype, cfg.num_linear_k_heads, cfg.get_ssm_state_shape()
+        )
+    return None
+
+
 class ReqManagerForMamba(ReqManager):
-    def __init__(self, max_request_num, max_sequence_length, mem_manager, linear_config: LinearAttCacheConfig):
+    ssm_deltas = None
+
+    @property
+    def ssm_slots_per_req(self):
+        return 1 if self.ssm_deltas is not None else self.mtp_step + 1
+
+    def get_ssm_state_index(self, req_idx: Union[int, torch.Tensor]):
+        """返回每个请求的首个完整状态槽位。"""
+        return req_idx * self.ssm_slots_per_req
+
+    @property
+    def ssm_checkpoints(self) -> torch.Tensor:
+        """按请求查看各层首槽，供前缀缓存和跨进程传输使用，共享原存储。"""
+        return self.req_to_ssm_state.buffer[:, :: self.ssm_slots_per_req]
+
+    def __init__(
+        self,
+        max_request_num,
+        max_sequence_length,
+        mem_manager,
+        linear_config: LinearAttCacheConfig,
+        *,
+        corex_compact_gdn: bool = False,
+    ):
         super().__init__(max_request_num, max_sequence_length, mem_manager)
-        self.mtp_step = get_env_start_args().mtp_step
+        args = get_env_start_args()
+        self.mtp_step = args.mtp_step
         # 因为在mtp的推理中，需要标记每个请求对应的mtp index状态(conv state 和 ssm state)，在mtp对应序列中
         # 的真实位置，所以需要需要一个标记来记录，不然算子无法找到真实的处理起点。
         self.req_to_mtp_state_index = (
@@ -456,12 +525,12 @@ class ReqManagerForMamba(ReqManager):
         # 所以不能支持 prefill decode mixed 操作了，因为一个decode过的请求，重新用prefill 算子跑，会出现读错linear
         # 状态位置的问题。导致bug, 在这里加个断言，以后可以支持上 TODO
         if self.mtp_step > 0:
-            assert get_env_start_args().enable_prefill_decode_mixed is False
+            assert args.enable_prefill_decode_mixed is False
 
-        self.big_page_token_num = (
-            get_env_start_args().linear_att_page_block_num * get_env_start_args().linear_att_hash_page_size
-        )
+        self.big_page_token_num = args.linear_att_page_block_num * args.linear_att_hash_page_size
         self.linear_config = linear_config
+        self.prefix_histories = []
+        self.kv_slot_states = collections.defaultdict(list)
 
         self.req_to_conv_state = LayerCache(
             size=(max_request_num + 1),
@@ -470,8 +539,19 @@ class ReqManagerForMamba(ReqManager):
             layer_num=self.linear_config.linear_layer_num,
             device=self.target_device,
         )
+        delta_shape = _get_ssm_delta_shape(args, linear_config, corex_compact_gdn)
+        if delta_shape is not None:
+            # CoreX 每行保存一个请求的全部候选，MetaX 每行保存一个候选。
+            self._delta_slots_per_req = 1 if corex_compact_gdn else self.mtp_step
+            self.ssm_deltas = LayerCache(
+                size=(max_request_num + 1) * self._delta_slots_per_req,
+                dtype=linear_config.ssm_state_dtype,
+                shape=delta_shape,
+                layer_num=linear_config.linear_layer_num,
+                device=self.target_device,
+            )
         self.req_to_ssm_state = LayerCache(
-            size=(max_request_num + 1) * (self.mtp_step + 1),
+            size=(max_request_num + 1) * self.ssm_slots_per_req,
             dtype=self.linear_config.ssm_state_dtype,
             shape=self.linear_config.get_ssm_state_shape(),
             layer_num=self.linear_config.linear_layer_num,
@@ -481,11 +561,13 @@ class ReqManagerForMamba(ReqManager):
 
     def init_linear_att_state(self, req: "InferReq"):
         conv_index = req.req_idx
-        ssm_start = req.req_idx * (self.mtp_step + 1)
+        ssm_start = self.get_ssm_state_index(req.req_idx)
         self.req_to_conv_state.buffer[:, conv_index, ...].fill_(0)
-        # #17: zero the FULL (mtp_step + 1)-row SSM block, not just canonical row +0, so a future
-        # first-step verify reading offset>0 after fresh init never hits a never-written row (NaN).
-        self.req_to_ssm_state.buffer[:, ssm_start : ssm_start + (self.mtp_step + 1), ...].fill_(0)
+        # 新请求清空所有物理槽位，包括分离存放的 MTP 更新量。
+        self.req_to_ssm_state.buffer[:, ssm_start : ssm_start + self.ssm_slots_per_req, ...].fill_(0)
+        if self.ssm_deltas is not None:
+            start = req.req_idx * self._delta_slots_per_req
+            self.ssm_deltas.buffer[:, start : start + self._delta_slots_per_req].zero_()
         if self.req_to_mtp_state_index is not None:
             self.req_to_mtp_state_index[req.req_idx] = 0
         return
@@ -497,28 +579,25 @@ class ReqManagerForMamba(ReqManager):
         layer_idx_in_linear = self.linear_config.get_linear_state_layer_index(layer_idx_in_all)
         conv_states = self.req_to_conv_state.buffer[layer_idx_in_linear]
         ssm_states = self.req_to_ssm_state.buffer[layer_idx_in_linear]
-        return conv_states, ssm_states
+        deltas = self.ssm_deltas.buffer[layer_idx_in_linear] if self.ssm_deltas is not None else None
+        return conv_states, ssm_states, deltas
 
-    def copy_big_page_buffer_to_linear_att_state(self, big_page_buffer_idx: int, req: "InferReq"):
-        from .linear_att_cache_manager import LinearAttCacheManager
+    def copy_kv_slot_states(self, src: torch.Tensor, dst: torch.Tensor):
+        for stride, states in self.kv_slot_states.items():
+            src_rows = (src[::stride] // stride).to(self.target_device, dtype=torch.long, non_blocking=True)
+            dst_rows = (dst[::stride] // stride).to(self.target_device, dtype=torch.long, non_blocking=True)
+            for state in states:
+                state.index_copy_(0, dst_rows, state.index_select(0, src_rows))
 
-        big_page_buffers: LinearAttCacheManager = self.mem_manager.linear_att_big_page_buffers
-
-        conv_state, ssm_state = big_page_buffers.get_state_cache(buffer_idx=big_page_buffer_idx)
-        self._restore_linear_att_state(req.req_idx, conv_state, ssm_state)
-
-    def copy_small_page_buffer_to_linear_att_state(
-        self, req: "InferReq", linear_att_small_page_buffers: LinearAttCacheManager
+    def restore_linear_att_state(
+        self, req: "InferReq", buffers: LinearAttCacheManager, buffer_idx: int, non_blocking: bool = False
     ):
-        conv_state, ssm_state = linear_att_small_page_buffers.get_state_cache(
-            buffer_idx=req.shared_kv_node.small_page_buffer_idx
-        )
-        self._restore_linear_att_state(req.req_idx, conv_state, ssm_state)
-
-    def _restore_linear_att_state(self, req_idx: int, conv_state: torch.Tensor, ssm_state: torch.Tensor):
-        # 按缓存原形状恢复已提交窗口，两种布局都保留 MTP 尾部。
-        rows, cols = conv_state.shape[-2:]
-        self.req_to_conv_state.buffer[:, req_idx, :rows, :cols] = conv_state
-        self.req_to_ssm_state.buffer[:, req_idx * (self.mtp_step + 1)] = ssm_state
+        buffers.restore_histories(req.req_idx, buffer_idx)
+        conv_state, ssm_state = buffers.get_state_cache(buffer_idx=buffer_idx)
+        conv_dest = self.req_to_conv_state.buffer[:, req.req_idx]
+        # 只覆盖已提交的卷积历史，保留 MTP 预留区域。
+        _, rows, cols = conv_state.shape
+        conv_dest[:, :rows, :cols].copy_(conv_state, non_blocking=non_blocking)
+        self.ssm_checkpoints[:, req.req_idx].copy_(ssm_state, non_blocking=non_blocking)
         if self.req_to_mtp_state_index is not None:
-            self.req_to_mtp_state_index[req_idx] = 0
+            self.req_to_mtp_state_index[req.req_idx] = 0

@@ -10,6 +10,7 @@ def _scatter_routing_topk_to_cpu(
     mem_indexes,
     routing_buffer_ptr,
     total_size,
+    ids_row_stride,
     moe_layer_index: tl.constexpr,
     layer_topk_size: tl.constexpr,
     topk: tl.constexpr,
@@ -23,7 +24,8 @@ def _scatter_routing_topk_to_cpu(
     token_offsets = offsets // topk
     topk_offsets = offsets - token_offsets * topk
     mem_index = tl.load(mem_indexes + token_offsets, mask=mask, other=-1).to(tl.int64)
-    data = tl.load(topk_ids + offsets, mask=mask, other=0)
+    # 融合路由的行尾还包含共享专家，按原始行步长跳过该列。
+    data = tl.load(topk_ids + token_offsets * ids_row_stride + topk_offsets, mask=mask, other=0)
 
     dst_offsets = mem_index * layer_topk_size + moe_layer_index * topk + topk_offsets
     if dtype_id == 1:
@@ -51,7 +53,7 @@ def scatter_routing_topk_to_cpu(
     assert routing_buffer_ptr.numel() == 1
     assert topk_ids.dim() == 2
     assert topk_ids.shape[1] == topk
-    assert topk_ids.is_contiguous()
+    assert topk_ids.stride(1) == 1
     assert 0 <= moe_layer_index < num_moe_layers
 
     num_tokens = topk_ids.shape[0]
@@ -67,6 +69,7 @@ def scatter_routing_topk_to_cpu(
         mem_indexes=mem_indexes,
         routing_buffer_ptr=routing_buffer_ptr,
         total_size=total_size,
+        ids_row_stride=topk_ids.stride(0),
         moe_layer_index=moe_layer_index,
         layer_topk_size=layer_topk_size,
         topk=topk,

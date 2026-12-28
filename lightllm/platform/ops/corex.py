@@ -49,16 +49,15 @@ def lm_head(
     weight: torch.Tensor,
     out: torch.Tensor,
 ) -> torch.Tensor:
-    # MR-V100 上 M=1、K>=4096 的 torch.mm 只有约 150 GB/s。ixformer linear 约 0.9 ms，
-    # 和 torch.mm 的差在 bf16 舍入内。ixf.mm 在这个 K 上别用。
-    if (
-        input.shape[1] == 1
-        and input.shape[0] >= 4096
-        and input.dtype == torch.bfloat16
-        and weight.dtype == torch.bfloat16
-    ):
-        ixf.linear(input.reshape(1, -1), weight, output=out.view(1, -1))
-        return out
+    # 在 MR-V100 上，处理单个隐藏维度为 2048 的 token 时，使用 input.T @ weight.T 更快。
+    # 此时 out.T 仍是连续张量，无需额外拷贝。
+    if input.shape[1] == 1 and input.dtype == weight.dtype == torch.bfloat16:
+        if input.shape[0] == 2048:
+            torch.mm(input.T, weight.T, out=out.T)
+            return out
+        if input.shape[0] >= 4096:
+            ixf.linear(input.reshape(1, -1), weight, output=out.view(1, -1))
+            return out
     torch.mm(weight, input, out=out)
     return out
 
@@ -139,10 +138,10 @@ def residual_rms_norm(
     out: torch.Tensor,
     residual_out: torch.Tensor,
 ) -> torch.Tensor:
-    """Fused ``rms_norm(hidden + delta)``.
+    """融合残差相加和 RMSNorm，计算 ``rms_norm(hidden + delta)``。
 
-    Not part of ``OpsProtocol``, so it is not registered as a dispatchable op --
-    callers import it directly (see ``Qwen3NextTransformerLayerInfer``).
+    ``OpsProtocol`` 未定义此接口，因此该算子未注册到分发机制中。
+    调用方直接导入此函数，参见 ``Qwen3NextTransformerLayerInfer``。
     """
     ixf.residual_rms_norm(
         input,

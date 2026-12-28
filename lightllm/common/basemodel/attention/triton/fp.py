@@ -439,21 +439,9 @@ class CoreXTritonPrefillAttState(TritonPrefillAttState):
     ) -> torch.Tensor:
         if self.page_table is None:
             return super().prefill_att(q, k, v, att_control=att_control, alloc_func=alloc_func)
-        return self._nomarl_prefill_att(q, k, v, att_control=att_control, alloc_func=alloc_func)
-
-    def _nomarl_prefill_att(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        att_control: AttControl = AttControl(),
-        alloc_func=torch.empty,
-    ):
-        if self.page_table is None:
-            return super()._nomarl_prefill_att(q, k, v, att_control=att_control, alloc_func=alloc_func)
         if att_control.use_alibi:
             raise NotImplementedError("CoreX paged KV does not support alibi attention")
-        out = alloc_func(q.shape, q.dtype, device=q.device)
+        out = alloc_func(q.shape, dtype=q.dtype, device=q.device)
         _ixformer_attention(
             self.infer_state,
             q,
@@ -516,19 +504,7 @@ class CoreXTritonDecodeAttState(TritonDecodeAttState):
             return super().decode_att(q, k, v, att_control=att_control, alloc_func=alloc_func)
         if att_control.use_alibi:
             raise NotImplementedError("CoreX paged KV does not support alibi attention")
-        if self.query_width > 1:
-            return self._grouped_decode_att(q=q, k=k, v=v, att_control=att_control, alloc_func=alloc_func)
-        return self._single_row_decode_att(q, k, v, att_control, alloc_func)
-
-    def _grouped_decode_att(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        att_control: AttControl,
-        alloc_func,
-    ) -> torch.Tensor:
-        out = alloc_func(q.shape, q.dtype, device=q.device)
+        out = alloc_func(q.shape, dtype=q.dtype, device=q.device)
         _ixformer_attention(
             self.infer_state,
             q,
@@ -539,24 +515,8 @@ class CoreXTritonDecodeAttState(TritonDecodeAttState):
             self.page_table,
             causal=True,
             max_kv_seq_len=self.page_kv_view_len,
-            cache_seqlens=self.b_group_seq_len,
+            cache_seqlens=self.b_group_seq_len if self.query_width > 1 else self.infer_state.b_seq_len,
             max_query_len=self.query_width,
             cu_query_lens=self.b1_cu_group_q_lens,
-        )
-        return out
-
-    def _single_row_decode_att(self, q, k, v, att_control, alloc_func) -> torch.Tensor:
-        out = alloc_func(q.shape, q.dtype, device=q.device)
-        _ixformer_attention(
-            self.infer_state,
-            q,
-            k,
-            v,
-            out,
-            att_control,
-            self.page_table,
-            causal=True,
-            max_kv_seq_len=self.page_kv_view_len,
-            cache_seqlens=self.infer_state.b_seq_len,
         )
         return out

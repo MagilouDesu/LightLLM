@@ -37,8 +37,21 @@ class LinearAttCacheManager:
             device="cpu",
             size_first=True,
         )
+        self.histories = []
         self.clear_to_init_state()
         return
+
+    def register_history(self, history: torch.Tensor):
+        # 与线性状态共用页编号和淘汰周期，避免按每个 KV 槽位分配历史。
+        self.histories.append((history, history.new_empty((self.size, *history.shape[1:]))))
+
+    def save_histories(self, req_idx: int, buffer_idx: int):
+        for history, cache in self.histories:
+            cache[buffer_idx].copy_(history[req_idx])
+
+    def restore_histories(self, req_idx: int, buffer_idx: int):
+        for history, cache in self.histories:
+            history[req_idx].copy_(cache[buffer_idx])
 
     def get_state_cache(self, buffer_idx: int):
         return self.conv_state_cache.buffer[buffer_idx, ...], self.ssm_state_cache.buffer[buffer_idx, ...]

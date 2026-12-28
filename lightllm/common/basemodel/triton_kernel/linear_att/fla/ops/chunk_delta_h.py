@@ -46,6 +46,7 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     ht,
     cu_seqlens,
     chunk_offsets,
+    state_indices,
     T,
     H: tl.constexpr,
     Hg: tl.constexpr,
@@ -74,6 +75,12 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         bos, eos = i_n * T, i_n * T + T
         NT = tl.cdiv(T, BT)
         boh = i_n * NT
+
+    if state_indices is not None:
+        # 图内空段不读写缓存，真实请求直接使用各自的 SSM 槽位。
+        if T == 0:
+            return
+        i_nh = tl.load(state_indices + i_n).to(tl.int64) * H + i_h
 
     # [BK, BV]
     b_h1 = tl.zeros([64, BV], dtype=tl.float32)
@@ -270,6 +277,8 @@ def _prefer_maca_fwd_h_tile(run_config, T, cu_seqlens=None, batch=1):
     configs_gen_func=_get_chunk_delta_h_configs,
     static_key_func=_get_chunk_delta_h_static_key,
     run_key_func=_get_chunk_delta_h_run_key,
+    # 按请求索引写回时，初始状态和最终状态共用缓存。预热不能推进真实请求的状态。
+    mutates_args=["initial_state"],
 )
 def chunk_gated_delta_rule_fwd_h(
     k: torch.Tensor,
@@ -282,6 +291,7 @@ def chunk_gated_delta_rule_fwd_h(
     chunk_size: int = 64,  # SY: remove this argument and force chunk size 64?
     save_new_value: bool = True,
     cu_seqlens: torch.LongTensor | None = None,
+    state_indices: torch.Tensor | None = None,
     run_config=None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # This kernel is slightly different from fla to support Q/K with different head numbers.
@@ -303,7 +313,9 @@ def chunk_gated_delta_rule_fwd_h(
     assert K <= 256, "current kernel does not support head dimension larger than 256."
 
     h = k.new_empty(B, NT, H, K, V)
-    final_state = k.new_empty(N, H, K, V, dtype=torch.float32) if output_final_state else None
+    final_state = None
+    if output_final_state:
+        final_state = initial_state if state_indices is not None else k.new_empty(N, H, K, V, dtype=torch.float32)
 
     v_new = torch.empty_like(u) if save_new_value else None
 
@@ -336,6 +348,7 @@ def chunk_gated_delta_rule_fwd_h(
         ht=final_state,
         cu_seqlens=cu_seqlens,
         chunk_offsets=chunk_offsets,
+        state_indices=state_indices,
         T=T,
         H=H,
         Hg=Hg,

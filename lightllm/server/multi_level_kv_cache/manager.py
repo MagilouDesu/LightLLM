@@ -44,9 +44,10 @@ class MultiLevelKVCacheManager:
         self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=6 if self.only_cpu_cache_enable else 500)
         # 控制进行 cpu cache 页面匹配的时间，超过时间则不再匹配，直接转发。
         self.cpu_cache_time_out = 0.5
-        self.recv_queue = Queue(maxsize=1024)
-        self.cpu_cache_thread = threading.Thread(target=self.cpu_cache_hanle_loop, daemon=True)
-        self.cpu_cache_thread.start()
+        # 匹配线程只提交结果，避免多个线程并发操作同一个 ZMQ PUSH 套接字。
+        self.send_queue = Queue(maxsize=1024)
+        self.send_thread = threading.Thread(target=self._send_loop, daemon=True)
+        self.send_thread.start()
 
         self.disk_cache_worker = None
         self.disk_cache_thread = None
@@ -62,14 +63,13 @@ class MultiLevelKVCacheManager:
             self.disk_cache_thread.start()
         return
 
-    def cpu_cache_hanle_loop(self):
+    def _send_loop(self):
         while True:
+            group = self.send_queue.get()
             try:
-                current_group_req = self.recv_queue.get()
-
-                self.executor.submit(self._handle_group_req_multi_cache_match, current_group_req, time.time())
-            except BaseException as e:
-                logger.exception(str(e))
+                self.send_to_router.send_pyobj(group, protocol=pickle.HIGHEST_PROTOCOL)
+            except Exception:
+                logger.exception("多级缓存向路由器转发请求失败")
 
     def _cpu_cache_match(self, token_hash_list: List[int]) -> List[int]:
         """
@@ -144,7 +144,7 @@ class MultiLevelKVCacheManager:
         # 超时时，放弃进行 cache page 的匹配。
         current_time = time.time()
         if current_time - start_time >= self.cpu_cache_time_out:
-            self.send_to_router.send_pyobj(group_req_indexes, protocol=pickle.HIGHEST_PROTOCOL)
+            self.send_queue.put(group_req_indexes)
             logger.warning(
                 f"cache matching time out {current_time - start_time}s, "
                 f"group_req_id: {group_req_indexes.group_req_id}"
@@ -164,7 +164,7 @@ class MultiLevelKVCacheManager:
                 continue
 
             req: Req = req
-            if req.sample_params.prompt_logprobs >= 0:
+            if req.sample_params.disable_prompt_cache or req.sample_params.prompt_logprobs >= 0:
                 continue
 
             token_hash_list = req.token_hash_list.get_all()
@@ -211,7 +211,7 @@ class MultiLevelKVCacheManager:
         for req in reqs:
             self.shm_req_manager.put_back_req_obj(req)
 
-        self.send_to_router.send_pyobj(group_req_indexes, protocol=pickle.HIGHEST_PROTOCOL)
+        self.send_queue.put(group_req_indexes)
         return
 
     def recv_loop(self):
@@ -240,7 +240,7 @@ class MultiLevelKVCacheManager:
                     recv_max_count = 128
 
                 for recv_obj in recv_objs:
-                    self.recv_queue.put(recv_obj)
+                    self.executor.submit(self._handle_group_req_multi_cache_match, recv_obj, time.time())
 
                 if len(recv_objs) == 0:
                     time.sleep(0.01)

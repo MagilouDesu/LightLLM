@@ -52,35 +52,16 @@ class Qwen3NextTransformerLayerWeight(Qwen3MOETransformerLayerWeight):
 
     def _init_moe(self):
         moe_intermediate_size = self.network_config_["moe_intermediate_size"]
-        self.moe_gate = ROWMMWeight(
-            in_dim=self.network_config_["hidden_size"],
-            out_dims=[self.n_routed_experts],
-            weight_names=f"model.layers.{self.layer_num_}.mlp.gate.weight",
-            data_type=self.data_type_,
-            quant_method=None,
-            tp_rank=0,
-            tp_world_size=1,
-        )
         enable_ep_moe = get_env_start_args().enable_ep_moe
-        # Fused shared expert is only supported in TP mode. EP keeps the shared
-        # expert as a separate FFN and adds its output after routed MoE.
+        # TP 将共享专家排在路由专家之后，EP 单独执行共享专家。
         self.num_fused_shared_experts = 0 if enable_ep_moe else 1
-        self.shared_expert_gate = ROWMMWeight(
-            in_dim=self.network_config_["hidden_size"],
-            out_dims=[1],
-            weight_names=f"model.layers.{self.layer_num_}.mlp.shared_expert_gate.weight",
-            data_type=self.data_type_,
-            bias_names=None,
-            quant_method=None,
-            tp_rank=0,
-            tp_world_size=1,
-        )
+        prefix = f"model.layers.{self.layer_num_}.mlp"
         self.experts = FusedMoeWeight(
             gate_proj_name="gate_proj",
             down_proj_name="down_proj",
             up_proj_name="up_proj",
             e_score_correction_bias_name="",
-            weight_prefix=f"model.layers.{self.layer_num_}.mlp.experts",
+            weight_prefix=f"{prefix}.experts",
             n_routed_experts=self.n_routed_experts,
             hidden_size=self.network_config_["hidden_size"],
             moe_intermediate_size=moe_intermediate_size,
@@ -90,9 +71,19 @@ class Qwen3NextTransformerLayerWeight(Qwen3MOETransformerLayerWeight):
             layer_num=self.layer_num_,
             network_config=self.network_config_,
         )
+        self._init_moe_gates(f"{prefix}.gate.weight", f"{prefix}.shared_expert_gate.weight")
         if enable_ep_moe:
             self._init_moe_shared_expert_ffn()
         return
+
+    def _init_moe_gates(self, gate_name, shared_gate_name):
+        hidden = self.network_config_["hidden_size"]
+        self.moe_gate = ROWMMWeight(
+            hidden, [self.n_routed_experts], gate_name, self.data_type_, tp_rank=0, tp_world_size=1
+        )
+        self.shared_expert_gate = ROWMMWeight(
+            hidden, [1], shared_gate_name, self.data_type_, tp_rank=0, tp_world_size=1
+        )
 
     def _init_norm(self):
         hidden_size = self.network_config_["hidden_size"]

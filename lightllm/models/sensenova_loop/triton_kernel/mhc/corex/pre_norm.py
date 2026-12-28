@@ -21,15 +21,6 @@ from lightllm.models.sensenova_loop.triton_kernel.mhc.pre_norm import (
 )
 
 
-def is_corex_mhc() -> bool:
-    try:
-        from lightllm.utils.envs_utils import get_env_start_args
-
-        return getattr(get_env_start_args(), "hardware_platform", "cuda") == "corex"
-    except Exception:
-        return False
-
-
 @triton.jit
 def _hc_proj_corex_kernel(
     x,

@@ -26,11 +26,12 @@ def test_gen_decode_params_basic():
 def test_fused_decode_matches_reference(size):
     lengths = torch.arange(1, size + 1, dtype=torch.int32, device="cuda")
     for inputs in (lengths, lengths[::2], lengths.long()):
-        reference = gen_decode_params(inputs)
-        fused = gen_decode_params(inputs, fused=True)
-        assert fused[2] is inputs
-        for actual, expected in zip(fused, reference):
-            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        q, cu_q, kv, cu_kv, positions = gen_decode_params(inputs)
+        assert kv is inputs
+        torch.testing.assert_close(q, torch.ones_like(inputs, dtype=torch.int32))
+        torch.testing.assert_close(cu_q, torch.arange(inputs.numel() + 1, dtype=torch.int32, device=inputs.device))
+        torch.testing.assert_close(cu_kv, torch.nn.functional.pad(inputs.cumsum(0, dtype=torch.int32), (1, 0)))
+        torch.testing.assert_close(positions, inputs - 1)
 
 
 if __name__ == "__main__":

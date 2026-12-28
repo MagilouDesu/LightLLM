@@ -52,6 +52,9 @@ def tokenizer_supports_force_thinking() -> bool:
     """Whether this tokenizer supports thinking / reasoning."""
 
     assert tokenizer is not None
+    # 用 Python 实现的对话编码器可能没有可供检查的 Jinja 模板。
+    if getattr(tokenizer, "supports_thinking", False):
+        return True
 
     try:
         ans = "thinking" in tokenizer.chat_template or "enable_thinking" in tokenizer.chat_template

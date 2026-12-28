@@ -21,6 +21,11 @@ class InferStateInfo:
     推理时用的信息结构体
     """
 
+    # init_some_extra_state 中，KV 长度与 b_seq_len 共享张量，起始偏移是累计长度的前缀视图。
+    # 回放时只拷贝原张量。子类若为这些字段分配独立存储，需将其从对应集合移除。
+    _prefill_graph_skip = frozenset(("b_kv_seq_len", "b_q_start_loc"))
+    _decode_graph_skip = frozenset(("b_kv_seq_len", "b_kv_start_loc"))
+
     def __init__(self):
         # prefill 和 decode 使用的 att 状态对象
         self.prefill_att_state: BasePrefillAttState = None
@@ -32,11 +37,14 @@ class InferStateInfo:
 
         self.input_ids: torch.Tensor = None
         self.batch_size: int = None
+        self.use_prefill_graph = False
+        self.capture_prefill_graph = False
         self.total_token_num: int = None
         self.b_req_idx: torch.Tensor = None
         self.b_ready_cache_len: torch.Tensor = None  # only for prefill prompt cache used.
         # 复用路由切片，避免预填充时从 GPU 回读。
         self.prefill_request_slices: Optional[tuple[tuple[int, int, int, int], ...]] = None
+        self.b_ready_cache_len_cpu: list[int] | None = None
 
         self.b_shared_seq_len: torch.Tensor = None  # raw decode radix-cache shared lengths.
         self.b_shared_radix_node_id: torch.Tensor = None  # raw decode radix-node ids.
@@ -149,7 +157,7 @@ class InferStateInfo:
                 self.b_kv_seq_len,
                 self.b1_cu_kv_seq_len,
                 self.position_ids,
-            ) = gen_decode_params(self.b_seq_len, fused=self.platform_backend.runtime.fuse_decode_params)
+            ) = gen_decode_params(self.b_seq_len)
             self.b_kv_start_loc = self.b1_cu_kv_seq_len[0:-1]
         if self.platform_backend.name == "ascend":
             self.seq_len_manager.update(self.b1_cu_q_seq_len, self.b_kv_seq_len)
@@ -168,17 +176,22 @@ class InferStateInfo:
             if self.decode_att_state1 is not None:
                 self.decode_att_state1.init_state()
 
-    def copy_for_cuda_graph(self, new_infer_state: "InferStateInfo"):
+    def _copy_graph_tensors(self, source: "InferStateInfo", *, prefill: bool):
+        skip = self._prefill_graph_skip if prefill else self._decode_graph_skip
         destinations, sources = [], []
-        for attr_name, attr_value in vars(new_infer_state).items():
-            if isinstance(attr_value, torch.Tensor):
-                attr_ = getattr(self, attr_name, None)
-                if attr_ is not None and attr_.data_ptr() != attr_value.data_ptr():
-                    destinations.append(attr_)
-                    sources.append(attr_value)
-
+        for name, value in vars(source).items():
+            if not isinstance(value, torch.Tensor) or name in skip:
+                continue
+            target = getattr(self, name, None)
+            if target is None or (prefill and target.shape != value.shape):
+                continue
+            if target.data_ptr() != value.data_ptr():
+                destinations.append(target)
+                sources.append(value)
         self.platform_backend.runtime.copy_tensors(destinations, sources)
 
+    def copy_for_cuda_graph(self, new_infer_state: "InferStateInfo"):
+        self._copy_graph_tensors(new_infer_state, prefill=False)
         self.decode_att_state.copy_for_decode_cuda_graph(new_infer_state.decode_att_state)
         if self.decode_att_state1 is not None:
             self.decode_att_state1.copy_for_decode_cuda_graph(new_infer_state.decode_att_state1)
@@ -421,9 +434,5 @@ class InferStateInfo:
         return
 
     def copy_for_prefill_cuda_graph(self, new_infer_state: "InferStateInfo"):
-        for attr_name, attr_value in vars(new_infer_state).items():
-            if isinstance(attr_value, torch.Tensor):
-                attr_ = getattr(self, attr_name, None)
-                if attr_ is not None and attr_.data_ptr() != attr_value.data_ptr() and attr_.shape == attr_value.shape:
-                    attr_.copy_(attr_value, non_blocking=True)
+        self._copy_graph_tensors(new_infer_state, prefill=True)
         return

@@ -34,7 +34,7 @@ from lightllm.distributed import all_reduce
 from lightllm.utils.envs_utils import get_env_start_args
 from functools import partial
 from lightllm.utils.device_utils import is_corex
-from lightllm.common.quantization.w8a8 import w8a8MacaQuantizationMethod
+from lightllm.common.quantization.w8a8 import w8a8CorexQuantizationMethod, w8a8MacaQuantizationMethod
 
 logger = init_logger(__name__)
 
@@ -333,10 +333,7 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
             )
 
         gdn_out = self._linear_post(core_attn_out, z, layer_weight)
-
-        if self.tp_world_size_ > 1:
-            all_reduce(gdn_out, op=dist.ReduceOp.SUM, group=infer_state.dist_group, async_op=False)
-        return gdn_out
+        return self._reduce_linear_output(gdn_out, infer_state)
 
     @staticmethod
     def _norm_int8_projection(hidden, norm, eps, projection, delta=None):
@@ -454,7 +451,9 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
             alloc_func=self.alloc_tensor,
         )
         gdn_out = self._linear_post(core_attn_out, z, layer_weight)
+        return self._reduce_linear_output(gdn_out, infer_state)
 
+    def _reduce_linear_output(self, gdn_out, infer_state):
         if self.tp_world_size_ > 1:
             all_reduce(gdn_out, op=dist.ReduceOp.SUM, group=infer_state.dist_group, async_op=False)
         return gdn_out
@@ -465,7 +464,12 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
         layer_weight: Qwen3NextTransformerLayerWeight,
     ) -> torch.Tensor:
         input = input.view(-1, self.embed_dim_)
-        return layer_weight.linear_in_proj.mm(input)
+        projection = layer_weight.linear_in_proj
+        if isinstance(projection.quant_method, w8a8CorexQuantizationMethod):
+            return projection.quant_method.apply(
+                input, projection.mm_param, bias=projection.bias, allow_strided_output=True
+            )
+        return projection.mm(input)
 
     def _linear_post(
         self,

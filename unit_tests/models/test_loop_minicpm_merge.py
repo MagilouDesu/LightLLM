@@ -59,18 +59,28 @@ def model_config(model_type):
     }
 
 
-@pytest.mark.parametrize("model_type", ["minicpmv4_6", "sensenova_loop"])
+@pytest.mark.parametrize("model_type", ["minicpmv4_6", "sensenova_loop", "qwen4_moe"])
 @pytest.mark.parametrize("platform", ["cuda", "maca", "mlu", "ascend"])
 def test_cache_loading_preserves_both_execution_layouts(monkeypatch, modules, model_type, platform):
-    _, cache = modules
+    config, cache = modules
     cfg = model_config(model_type)
     monkeypatch.setattr(PretrainedConfig, "get_config_dict", lambda *args, **kwargs: (cfg, {}))
     args = SimpleNamespace(
-        model_dir="synthetic", tp=4, dp=2, data_type="bf16", linear_att_ssm_data_type="fp32", hardware_platform=platform
+        model_dir="synthetic",
+        tp=4,
+        dp=2,
+        data_type="bf16",
+        linear_att_ssm_data_type="fp32",
+        hardware_platform=platform,
+        mtp_step=0,
+        enable_cpu_cache=False,
     )
     monkeypatch.setattr(cache, "get_env_start_args", lambda: args)
     monkeypatch.setattr(cache, "get_added_mtp_kv_layer_num", lambda: 1)
 
+    assert config.is_linear_att_mixed_model(args.model_dir)
+    monkeypatch.setattr(config, "get_model_type", lambda path: model_type)
+    assert config.get_tool_call_parser_for_model(args.model_dir) == "qwen3_coder"
     result = cache.LinearAttCacheConfig.load_from_args()
 
     assert result.tp_world_size == 2
@@ -87,7 +97,10 @@ def test_cache_loading_preserves_both_execution_layouts(monkeypatch, modules, mo
         assert result.layer_types == ()
     expected = (3, 64) if platform in ("mlu", "ascend") else (64, 3)
     assert result.get_conv_state_shape() == expected
-    assert result.get_mtp_conv_state_shape(2) == ((5, 64) if platform in ("mlu", "ascend") else (64, 5))
+    args.mtp_step = 2
+    feature_last = platform in ("mlu", "ascend", "maca")
+    assert result.get_conv_state_shape() == ((3, 64) if feature_last else (64, 3))
+    assert result.get_mtp_conv_state_shape(2) == ((5, 64) if feature_last else (64, 5))
 
 
 @pytest.mark.parametrize("model_type", ["minicpmv4_6", "sensenova_loop", "llava"])

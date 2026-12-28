@@ -104,7 +104,7 @@ class Qwen3_5MTPModel(Qwen3_5TpPartModel):
         return
 
     @torch.no_grad()
-    def prefill_eagle_kv(self, model_input: ModelInput) -> None:
+    def prefill_draft_kv(self, model_input: ModelInput) -> None:
         if (
             self.platform_backend.name != "maca"
             or self.args.enable_tpsp_mix_mode

@@ -147,6 +147,10 @@ class TpPartBaseModel:
         self._autotune_warmup()
         self._full_att_decode_autotune()
         self._init_padded_req()
+        # 捕获时必须已绑定路由缓冲区。定宽验证的填充行可使用整个保留页。
+        route_manager = kvargs.get("moe_route_info_manager")
+        if route_manager is not None:
+            route_manager.init_capture_buffer(kv_cache_size=self.mem_manager.size + get_page_size())
         self._init_cudagraph()
         self._init_prefill_cuda_graph()
         self._check_max_len_infer()
@@ -168,6 +172,10 @@ class TpPartBaseModel:
     @final
     def _verify_must(self):
         assert self.config["num_attention_heads"] % self.tp_world_size_ == 0
+        if self.expert_dtype in ("bf16", "int8") and self.args.enable_ep_moe:
+            raise ValueError("--enable_ep_moe only supports --expert_dtype fp8 or fp4")
+        if self.expert_dtype == "bf16" and self.data_type != torch.bfloat16:
+            raise ValueError("--expert_dtype bf16 requires --data_type bfloat16")
         return
 
     def _verify_params(self):
@@ -387,6 +395,10 @@ class TpPartBaseModel:
         else:
             return self._decode(model_input)
 
+    def prefill_draft_kv(self, model_input: ModelInput) -> None:
+        """为 EAGLE 草稿模型预填充 KV 缓存，调用方无需使用本次前向的输出。"""
+        self.forward(model_input)
+
     def _create_inferstate(self, model_input: ModelInput, microbatch_index: int = 0):
         infer_state = self.infer_state_class()
         infer_state.hidden_collector = self.hidden_collector_prototype.new_instance()
@@ -409,6 +421,7 @@ class TpPartBaseModel:
         if model_input.is_prefill:
             infer_state.prefill_request_slices = model_input.prefill_request_slices
             infer_state.prefill_q_lengths = model_input.prefill_q_lengths
+            infer_state.b_ready_cache_len_cpu = model_input.b_ready_cache_len_cpu
             if model_input.b_ready_cache_len is not None:
                 infer_state.b_ready_cache_len = model_input.b_ready_cache_len
             else:
@@ -572,6 +585,8 @@ class TpPartBaseModel:
         new_model_input.b_prefill_start_loc = b_q_seq_len.cumsum(dim=0, dtype=torch.int32) - b_q_seq_len
         # 构建新的list, 使用 append 可能会让外面使用的数组引用发生变化，导致错误。
         new_model_input.b_prefill_has_output_cpu = [e for e in new_model_input.b_prefill_has_output_cpu] + [False]
+        if model_input.b_ready_cache_len_cpu is not None:
+            new_model_input.b_ready_cache_len_cpu = model_input.b_ready_cache_len_cpu + [0]
 
         new_model_input.multimodal_params = [e for e in new_model_input.multimodal_params] + [
             {"images": [], "audios": []}
@@ -615,6 +630,9 @@ class TpPartBaseModel:
 
         return new_model_output
 
+    def _can_run_prefill_graph(self, handle_token_num: int, model_input: ModelInput) -> bool:
+        return self.prefill_graph is not None and self.prefill_graph.can_run(handle_token_num=handle_token_num)
+
     def _prefill(
         self,
         model_input: ModelInput,
@@ -638,7 +656,8 @@ class TpPartBaseModel:
         if self.args.enable_tpsp_mix_mode:
             infer_handle_token_num = triton.cdiv(infer_handle_token_num, self.tp_world_size_) * self.tp_world_size_
 
-        if self.prefill_graph is not None and self.prefill_graph.can_run(handle_token_num=infer_handle_token_num):
+        use_prefill_graph = self._can_run_prefill_graph(infer_handle_token_num, model_input)
+        if use_prefill_graph:
             infer_handle_token_num = self.prefill_graph.find_closest_graph_handle_token_num(
                 handle_token_num=infer_handle_token_num
             )
@@ -648,6 +667,9 @@ class TpPartBaseModel:
         )
 
         infer_state = self._create_inferstate(model_input)
+        infer_state.use_prefill_graph = use_prefill_graph
+        if use_prefill_graph:
+            infer_state.capture_prefill_graph = self.prefill_graph.need_capture(infer_handle_token_num)
         init_req_to_token_indexes(
             req_to_token_indexs=self.req_manager.req_to_token_indexs,
             b_req_idx=infer_state.b_req_idx,
@@ -765,14 +787,8 @@ class TpPartBaseModel:
 
             return [_input_embs]
 
-        handle_token_num = infer_state.input_ids.shape[0]
-
-        if self.prefill_graph is not None and self.prefill_graph.can_run(handle_token_num=handle_token_num):
-            finded_handle_token_num = self.prefill_graph.find_closest_graph_handle_token_num(
-                handle_token_num=handle_token_num
-            )
-            assert finded_handle_token_num == handle_token_num
-            if self.prefill_graph.need_capture(handle_token_num=finded_handle_token_num):
+        if infer_state.use_prefill_graph:
+            if infer_state.capture_prefill_graph:
                 output_tensors: List[torch.Tensor] = self.prefill_graph.capture_prefill(
                     prefill_func=prefill_func,
                     input_tensors=input_tensors,

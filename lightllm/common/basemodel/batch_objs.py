@@ -61,6 +61,8 @@ class ModelInput:
     # DeepSeek V4.1 Engram：(request slot, position, token id)。
     # 只带本次 KV 绑定里、第一个新 token 之前已经缓存的前缀尾巴。
     token_lookback: list[tuple[int, int, int]] = field(default_factory=list)
+    # QSA 结合已缓存长度和本轮查询长度选择每个请求的稀疏区间。
+    b_ready_cache_len_cpu: list[int] | None = None
 
     # MetaX INT8 KV 预填充复用路由切片（查询起止位置、请求 ID、前缀长度）。
     prefill_request_slices: Optional[tuple[tuple[int, int, int, int], ...]] = None
@@ -71,7 +73,7 @@ class ModelInput:
     # 采样前允许返回本卡词表分片。
     return_local_logits: bool = False
 
-    # MetaX 线性注意力用路由侧查询长度计算分块数。
+    # 线性注意力与 QSA 共用路由侧的查询长度。
     prefill_q_lengths: Optional[tuple[int, ...]] = None
 
     def to_device(self, device: torch.device):

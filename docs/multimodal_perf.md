@@ -90,9 +90,10 @@ attention cache defaults to one entry. Adjust it with `--linear-cache`.
 
 The launcher sets `LIGHTLLM_PLATFORM_PERF=1` for accelerated profiles.
 Single-rank MACA and MLU workers skip the device broadcast and confirm
-positive shared-memory hints under the lock. MACA also pins decode metadata,
-fuses contiguous int32 decode parameters and skips identity operations for
-plain greedy sampling. Mixed or constrained batches keep normal sampling.
+positive shared-memory hints under the lock. MACA also pins decode metadata
+and skips identity operations for plain greedy sampling. Mixed or constrained
+batches keep normal sampling. Decode parameter fusion uses the shared Triton
+kernel independently of the performance profile.
 On MLU, the router interval is 3 ms and the idle worker polls every millisecond.
 MiniCPM caches up to four visual graphs per model by device, dtype, packed
 shape and segment layout. Set `LIGHTLLM_VIT_MLUGRAPH_CACHE` to adjust capacity.
