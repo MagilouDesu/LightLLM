@@ -104,6 +104,12 @@ def test_all_launch_profiles(platform, model):
             backend = "auto" if expected == "performance" else "triton"
             assert "--llm_prefill_att_backend " + backend in out
             assert "--llm_decode_att_backend " + backend in out
+        if platform == "maca" and profile == "performance":
+            assert "--llm_prefill_att_backend " + ("flashinfer" if model == "llava" else "auto") in out
+            assert "--llm_decode_att_backend " + ("triton" if model == "llava" else "auto") in out
+        assert ("--disable_dynamic_prompt_cache" in out) == (
+            platform == "maca" and profile == "performance" and model == "llava"
+        )
         assert ("--disable_cudagraph" in out) == (platform == "ascend" or expected == "baseline")
         assert ("LIGHTLLM_PLATFORM_PERF=0" in out) == (platform == "ascend" or expected == "baseline")
         assert ("PAGE_SIZE=128" in out) == (platform == "ascend")

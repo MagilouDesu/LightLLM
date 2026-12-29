@@ -54,6 +54,12 @@ def configure(command, profile):
             if "--enable_prefill_cudagraph" not in args:
                 args.append("--enable_prefill_cudagraph")
             set_value("--chunked_prefill_size", min(4096, int(value("--batch_max_tokens", 4096))))
+    elif platform == "maca" and profile == "performance" and value("--model_name") == "llava-hf/llava-1.5-7b-hf":
+        # FlashInfer decode with MACA graph replay produced repeated answers on LLaVA.
+        set_value("--llm_prefill_att_backend", "flashinfer")
+        set_value("--llm_decode_att_backend", "triton")
+        if "--disable_dynamic_prompt_cache" not in args:
+            args.append("--disable_dynamic_prompt_cache")
     elif profile == "performance":
         set_value("--llm_prefill_att_backend", "auto")
         set_value("--llm_decode_att_backend", "auto")

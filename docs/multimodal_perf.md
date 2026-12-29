@@ -23,7 +23,13 @@ for Ascend. Retain the CANN environment on Ascend.
 | baseline | Off | Bounded functional configuration, SDPA vision, Triton text decode on CUDA, MACA and MLU |
 | eager | Off | Enable host-side optimizations, disable MLU vision graphs |
 | decode | Decode | Keep the baseline text attention choice, enable MLU vision graphs |
-| performance | Decode, plus MLU prefill | Auto-select text attention on CUDA LLaVA and MACA, use SDPA prefill and Triton decode on MLU |
+| performance | Decode, plus MLU prefill | Auto-select text attention on CUDA LLaVA and MACA InternVL/MiniCPM, use FlashInfer prefill and Triton decode on MACA LLaVA, and SDPA prefill and Triton decode on MLU |
+
+On MACA, the LLaVA performance profile keeps decode graphs enabled and
+disables dynamic prompt caching. With FlashInfer decode and graph replay,
+some MMStar responses repeated until the output limit. The mixed attention
+configuration completed all 1,500 requests without hitting that limit.
+Use `--dry-run` to confirm the selected backends before starting the server.
 
 On CUDA, both graph configurations changed some long-form outputs during
 a six-request comparison. The performance profile therefore retains the
