@@ -44,6 +44,37 @@ uses the query layout so that the captured region needs no host reads.
 If graph capture fails, keep the failure record and select a narrower profile
 explicitly. Confirm graph capture and selected attention backends in the log.
 
+## Text-only benchmark on MACA and MLU
+
+Use `--profile text-benchmark` for the text completions workload (1024 input
+IDs, 128 generated tokens, concurrency 2). The launcher configures the server.
+The client controls the workload. Use `--model internvl-8b` for the HF 8B
+checkpoint. The existing `internvl` selector continues to use the 4B model.
+
+```bash
+MLU_VISIBLE_DEVICES=0 python tools/multimodal_perf.py \
+  --platform mlu --model internvl-8b --model-dir /path/to/InternVL3_5-8B-HF \
+  --profile text-benchmark --port 8910 --nccl-port 18910 --dry-run
+```
+
+For MACA, use `--platform maca` and set both visibility variables to the
+same device. Inspect the selected settings, then remove `--dry-run` to start
+the server. Send requests to `/v1/completions` with IDs within the vocabulary.
+The benchmark used IDs 1000–31999 for LLaVA and 1000–49999 for the other models.
+
+| Model | MACA prefill / decode | MLU prefill / decode | MLU page size |
+| --- | --- | --- | --- |
+| LLaVA | FlashInfer / Triton | SDPA / CNNL | 16 |
+| InternVL3.5-8B-HF | FlashInfer / FlashInfer | SDPA / CNNL | 16 |
+| MiniCPM-V-4.6 | FlashInfer / Triton | SDPA / Triton | 1 |
+
+Both platforms use decode graphs for up to two requests and 2048 KV tokens,
+3 ms scheduling, no dynamic prompt caching and no prefill graph. The profile
+disables vision and audio for LLaVA and InternVL. MiniCPM keeps its multimodal
+entry point and uses 16 linear attention cache slots. MLU selects `fa3` for
+decode, which dispatches single-token pages to Triton. Use the multimodal
+profiles for image inputs and accuracy checks.
+
 ## MLU LLaVA short-context attention
 
 The performance profile sets `LIGHTLLM_MLU_SHORT_MHA=1` and limits decode

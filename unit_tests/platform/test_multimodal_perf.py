@@ -119,3 +119,56 @@ def test_all_launch_profiles(platform, model):
         assert ("LIGHTLLM_MLU_SHORT_MHA=1" in out) == short_mha
         assert ("LIGHTLLM_MLU_VISION_PIPELINE=1" in out) == short_mha
         assert "--max_req_total_len 4096" in out
+
+
+@pytest.mark.parametrize(
+    "platform,model,prefill,decode,page",
+    [
+        ("maca", "llava", "flashinfer", "triton", 1),
+        ("maca", "internvl-8b", "flashinfer", "flashinfer", 1),
+        ("maca", "minicpm", "flashinfer", "triton", 1),
+        ("mlu", "llava", "sdpa", "fa3", 16),
+        ("mlu", "internvl-8b", "sdpa", "fa3", 16),
+        ("mlu", "minicpm", "sdpa", "fa3", 1),
+    ],
+)
+def test_text_benchmark_dry_run(platform, model, prefill, decode, page):
+    out = subprocess.check_output(
+        [
+            sys.executable,
+            str(LAUNCHER),
+            "--dry-run",
+            "--platform",
+            platform,
+            "--model",
+            model,
+            "--profile",
+            "text-benchmark",
+            "--model-dir",
+            "/tmp/example",
+            "--port",
+            "8100",
+            "--nccl-port",
+            "8101",
+        ],
+        text=True,
+    )
+    assert f"PAGE_SIZE={page} " in out
+    assert f"--llm_prefill_att_backend {prefill}" in out
+    assert f"--llm_decode_att_backend {decode}" in out
+    assert "--disable_dynamic_prompt_cache" in out
+    assert "--disable_cudagraph" not in out and "--enable_prefill_cudagraph" not in out
+    assert "--graph_max_batch_size 2" in out and "--graph_max_len_in_batch 2048" in out
+    assert "--running_max_req_size 4" in out and "--schedule_time_interval 0.003" in out
+    assert ("--disable_vision" in out) == ("--disable_audio" in out) == (model != "minicpm")
+    assert ("--linear_att_cache_size 16" in out) == (model == "minicpm")
+    assert ("LIGHTLLM_MLU_FAST_LAUNCH=1" in out) == (platform == "mlu")
+    assert ("OpenGVLab/InternVL3_5-8B-HF" in out) == (model == "internvl-8b")
+
+
+def test_text_benchmark_requires_supported_model_and_platform():
+    for platform, model in [("cuda", "llava-hf/llava-1.5-7b-hf"), ("mlu", "OpenGVLab/InternVL3_5-4B")]:
+        with pytest.raises(ValueError):
+            configure(command(platform) + ["--model_name", model], "text-benchmark")
+    with pytest.raises(ValueError):
+        configure(command("mlu") + ["--model_name", "OpenGVLab/InternVL3_5-8B-HF"], "performance")

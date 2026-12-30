@@ -1,8 +1,16 @@
-"""Opt-in single-device LightLLM launch profiles for paired multimodal checks."""
+"""Opt-in single-device LightLLM launch profiles for multimodal checks and text benchmarks."""
 
 import argparse
 import os
 import sys
+
+PROFILES = ("baseline", "eager", "decode", "performance", "text-benchmark")
+MODELS = {
+    "llava": "llava-hf/llava-1.5-7b-hf",
+    "internvl": "OpenGVLab/InternVL3_5-4B",
+    "internvl-8b": "OpenGVLab/InternVL3_5-8B-HF",
+    "minicpm": "openbmb/MiniCPM-V-4.6",
+}
 
 
 def configure(command, profile):
@@ -19,12 +27,18 @@ def configure(command, profile):
             args.extend([key, str(new)])
 
     platform = value("--hardware_platform")
-    if profile not in ("baseline", "eager", "decode", "performance"):
+    if profile not in PROFILES:
         raise ValueError("Unknown performance profile")
     if platform not in ("cuda", "maca", "mlu", "ascend"):
         raise ValueError("Unsupported hardware platform")
     if any(value(key, "1") != "1" for key in ("--tp", "--dp", "--nnodes")) or value("--run_mode", "normal") != "normal":
         raise ValueError("Expected a single-device, normal-mode server")
+    model = value("--model_name")
+    if profile == "text-benchmark":
+        if platform not in ("maca", "mlu") or model not in (MODELS["llava"], MODELS["internvl-8b"], MODELS["minicpm"]):
+            raise ValueError("Text benchmarks require MACA or MLU and LLaVA, InternVL3.5-8B-HF or MiniCPM-V-4.6")
+    elif model == MODELS["internvl-8b"]:
+        raise ValueError("InternVL3.5-8B-HF requires the text-benchmark profile")
     # Neither graph configuration preserved all long answers in the paired CUDA check.
     long_models = ("OpenGVLab/InternVL3_5-4B", "openbmb/MiniCPM-V-4.6")
     if platform == "cuda" and profile == "performance" and value("--model_name") in long_models:
@@ -41,7 +55,33 @@ def configure(command, profile):
         args.remove("--disable_cudagraph")
     if platform in ("maca", "mlu"):
         set_value("--schedule_time_interval", "0.003")
-    if platform == "mlu":
+    if profile == "text-benchmark":
+        flags = ["--disable_dynamic_prompt_cache"]
+        if model != MODELS["minicpm"]:
+            flags.extend(["--disable_vision", "--disable_audio"])
+        for flag in flags:
+            if flag not in args:
+                args.append(flag)
+        set_value("--running_max_req_size", 4)
+        set_value("--chunked_prefill_size", 4096)
+        set_value("--graph_max_batch_size", 2)
+        set_value("--graph_max_len_in_batch", 2048)
+        if model == MODELS["minicpm"]:
+            set_value("--linear_att_cache_size", 16)
+        if platform == "mlu":
+            # Single-token pages use the Triton fallback in the MLU FA3 backend.
+            extra.update(
+                PAGE_SIZE="1" if model == MODELS["minicpm"] else "16",
+                DISABLE_GPU_TENSOR_CACHE="1",
+                LIGHTLLM_MLU_FAST_LAUNCH="1",
+            )
+            set_value("--llm_prefill_att_backend", "sdpa")
+            set_value("--llm_decode_att_backend", "fa3")
+        else:
+            extra["PAGE_SIZE"] = "1"
+            set_value("--llm_prefill_att_backend", "flashinfer")
+            set_value("--llm_decode_att_backend", "flashinfer" if model == MODELS["internvl-8b"] else "triton")
+    elif platform == "mlu":
         extra.update(DISABLE_GPU_TENSOR_CACHE="1", LIGHTLLM_VIT_MLUGRAPH="1" if profile != "eager" else "0")
         set_value("--llm_prefill_att_backend", "sdpa")
         set_value("--llm_decode_att_backend", "triton")
@@ -68,9 +108,9 @@ def configure(command, profile):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", choices=("baseline", "eager", "decode", "performance"), required=True)
+    parser.add_argument("--profile", choices=PROFILES, required=True)
     parser.add_argument("--platform", choices=("cuda", "maca", "mlu", "ascend"), required=True)
-    parser.add_argument("--model", choices=("llava", "internvl", "minicpm"), required=True)
+    parser.add_argument("--model", choices=MODELS, required=True)
     parser.add_argument("--model-dir", required=True)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--nccl-port", type=int, required=True)
@@ -85,11 +125,6 @@ def main():
         parser.error("The bounded profile requires a token budget of at least 8192")
     if not 4096 <= opts.request_limit <= opts.token_budget:
         parser.error("Request limit must be between 4096 and the total token budget")
-    names = {
-        "llava": "llava-hf/llava-1.5-7b-hf",
-        "internvl": "OpenGVLab/InternVL3_5-4B",
-        "minicpm": "openbmb/MiniCPM-V-4.6",
-    }
     cmd = [
         sys.executable,
         "-m",
@@ -99,7 +134,7 @@ def main():
         "--model_dir",
         opts.model_dir,
         "--model_name",
-        names[opts.model],
+        MODELS[opts.model],
         "--host",
         "127.0.0.1",
         "--port",
@@ -142,7 +177,10 @@ def main():
                 "triton",
             ]
         )
-    cmd, env = configure(cmd, opts.profile)
+    try:
+        cmd, env = configure(cmd, opts.profile)
+    except ValueError as exc:
+        parser.error(str(exc))
     if opts.platform == "ascend":
         env["PAGE_SIZE"] = "128"
     elif opts.platform == "maca":
