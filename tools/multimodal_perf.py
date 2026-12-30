@@ -4,7 +4,7 @@ import argparse
 import os
 import sys
 
-PROFILES = ("baseline", "eager", "decode", "performance", "text-benchmark", "text-latency")
+PROFILES = ("baseline", "eager", "decode", "performance", "text-benchmark", "text-latency", "internvl-long")
 MODELS = {
     "llava": "llava-hf/llava-1.5-7b-hf",
     "internvl": "OpenGVLab/InternVL3_5-4B",
@@ -34,11 +34,33 @@ def configure(command, profile):
     if any(value(key, "1") != "1" for key in ("--tp", "--dp", "--nnodes")) or value("--run_mode", "normal") != "normal":
         raise ValueError("Expected a single-device, normal-mode server")
     model = value("--model_name")
+    if profile == "internvl-long":
+        if platform != "maca" or model != MODELS["internvl-8b"]:
+            raise ValueError("The long-input profile requires MACA and InternVL3.5-8B-HF")
+        if any(flag in args for flag in ("--disable_vision", "--disable_audio")):
+            raise ValueError("The long-input profile requires the multimodal server")
+        for flag in ("--disable_cudagraph", "--enable_prefill_cudagraph"):
+            if flag in args:
+                args.remove(flag)
+        if "--disable_dynamic_prompt_cache" not in args:
+            args.append("--disable_dynamic_prompt_cache")
+        set_value("--max_total_token_num", 24576)
+        set_value("--max_req_total_len", 18432)
+        set_value("--batch_max_tokens", 18432)
+        set_value("--chunked_prefill_size", 16384)
+        set_value("--running_max_req_size", 1)
+        set_value("--visual_infer_batch_size", 1)
+        set_value("--graph_max_batch_size", 1)
+        set_value("--graph_max_len_in_batch", 17408)
+        set_value("--schedule_time_interval", "0.003")
+        set_value("--llm_prefill_att_backend", "flashinfer")
+        set_value("--llm_decode_att_backend", "flashinfer")
+        return args, {"LIGHTLLM_PLATFORM_PERF": "1", "PAGE_SIZE": "1"}
     if profile in ("text-benchmark", "text-latency"):
         if platform not in ("maca", "mlu") or model not in (MODELS["llava"], MODELS["internvl-8b"], MODELS["minicpm"]):
             raise ValueError("Text benchmarks require MACA or MLU and LLaVA, InternVL3.5-8B-HF or MiniCPM-V-4.6")
     elif model == MODELS["internvl-8b"]:
-        raise ValueError("InternVL3.5-8B-HF requires the text-benchmark profile")
+        raise ValueError("InternVL3.5-8B-HF requires a text profile or internvl-long")
     # Neither graph configuration preserved all long answers in the paired CUDA check.
     long_models = ("OpenGVLab/InternVL3_5-4B", "openbmb/MiniCPM-V-4.6")
     if platform == "cuda" and profile == "performance" and value("--model_name") in long_models:

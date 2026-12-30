@@ -209,3 +209,35 @@ def test_text_latency_rejects_unsupported_configurations():
             configure(command(platform) + model, "text-latency")
     with pytest.raises(ValueError):
         configure(command("maca") + model + ["--dp", "2"], "text-latency")
+
+
+def test_internvl_long_preserves_vision_and_uses_single_request_graph():
+    cmd = command("maca") + ["--model_name", launcher["MODELS"]["internvl-8b"]]
+    args, env = configure(cmd, "internvl-long")
+    assert "--disable_cudagraph" in cmd and "--disable_cudagraph" not in args
+    assert "--enable_prefill_cudagraph" not in args
+    assert "--disable_vision" not in args and "--disable_audio" not in args
+    assert "--disable_dynamic_prompt_cache" in args
+    assert env == {"LIGHTLLM_PLATFORM_PERF": "1", "PAGE_SIZE": "1"}
+    for flag, expected in (
+        ("--max_req_total_len", "18432"),
+        ("--max_total_token_num", "24576"),
+        ("--batch_max_tokens", "18432"),
+        ("--chunked_prefill_size", "16384"),
+        ("--running_max_req_size", "1"),
+        ("--graph_max_batch_size", "1"),
+        ("--graph_max_len_in_batch", "17408"),
+        ("--llm_prefill_att_backend", "flashinfer"),
+        ("--llm_decode_att_backend", "flashinfer"),
+    ):
+        assert args[args.index(flag) + 1] == expected
+
+
+def test_internvl_long_rejects_other_platforms_and_text_only():
+    model = ["--model_name", launcher["MODELS"]["internvl-8b"]]
+    with pytest.raises(ValueError):
+        configure(command("mlu") + model, "internvl-long")
+    with pytest.raises(ValueError):
+        configure(command("maca") + model + ["--disable_vision"], "internvl-long")
+    with pytest.raises(ValueError):
+        configure(command("maca") + ["--model_name", launcher["MODELS"]["llava"]], "internvl-long")

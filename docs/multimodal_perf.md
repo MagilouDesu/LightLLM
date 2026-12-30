@@ -44,6 +44,29 @@ uses the query layout so that the captured region needs no host reads.
 If graph capture fails, keep the failure record and select a narrower profile
 explicitly. Confirm graph capture and selected attention backends in the log.
 
+## MACA InternVL3.5-8B-HF long image-text input
+
+Use this profile for a single BF16 request with 16,384 input tokens including
+the image and 1,024 generated tokens. Set both visibility variables to the
+same idle device. The client sets the input length and generation limit.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 MACA_VISIBLE_DEVICES=0 python tools/multimodal_perf.py \
+  --platform maca --model internvl-8b --model-dir /path/to/InternVL3_5-8B-HF \
+  --profile internvl-long --port 8910 --nccl-port 18910 --dry-run
+```
+
+The launcher uses FlashInfer for prefill and decode, a 16,384-token prefill
+chunk and a single-request decode graph up to 17,408 KV tokens. The profile
+disables dynamic prompt caching. Remove `--dry-run` to start the server.
+Use `/v1/chat/completions` with streaming, greedy sampling, `ignore_eos` and
+a limit of 1,024 output tokens for the fixed-length comparison.
+
+Measure each round from the first request to the final response after warmup.
+With identical output counts, end-to-end efficiency is the A100 mean wall
+time divided by the MACA mean wall time. Report this separately from the
+throughput ratio normalized by peak compute.
+
 ## Text-only benchmark on MACA and MLU
 
 Use `--profile text-benchmark` for the text completions workload (1024 input
