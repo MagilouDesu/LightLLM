@@ -4,7 +4,7 @@ import argparse
 import os
 import sys
 
-PROFILES = ("baseline", "eager", "decode", "performance", "text-benchmark")
+PROFILES = ("baseline", "eager", "decode", "performance", "text-benchmark", "text-latency")
 MODELS = {
     "llava": "llava-hf/llava-1.5-7b-hf",
     "internvl": "OpenGVLab/InternVL3_5-4B",
@@ -34,7 +34,7 @@ def configure(command, profile):
     if any(value(key, "1") != "1" for key in ("--tp", "--dp", "--nnodes")) or value("--run_mode", "normal") != "normal":
         raise ValueError("Expected a single-device, normal-mode server")
     model = value("--model_name")
-    if profile == "text-benchmark":
+    if profile in ("text-benchmark", "text-latency"):
         if platform not in ("maca", "mlu") or model not in (MODELS["llava"], MODELS["internvl-8b"], MODELS["minicpm"]):
             raise ValueError("Text benchmarks require MACA or MLU and LLaVA, InternVL3.5-8B-HF or MiniCPM-V-4.6")
     elif model == MODELS["internvl-8b"]:
@@ -55,7 +55,7 @@ def configure(command, profile):
         args.remove("--disable_cudagraph")
     if platform in ("maca", "mlu"):
         set_value("--schedule_time_interval", "0.003")
-    if profile == "text-benchmark":
+    if profile in ("text-benchmark", "text-latency"):
         flags = ["--disable_dynamic_prompt_cache"]
         if model != MODELS["minicpm"]:
             flags.extend(["--disable_vision", "--disable_audio"])
@@ -81,6 +81,17 @@ def configure(command, profile):
             extra["PAGE_SIZE"] = "1"
             set_value("--llm_prefill_att_backend", "flashinfer")
             set_value("--llm_decode_att_backend", "flashinfer" if model == MODELS["internvl-8b"] else "triton")
+        if profile == "text-latency":
+            if platform == "maca":
+                extra["LIGHTLLM_MACA_FAST_IDLE"] = "1"
+                set_value("--schedule_time_interval", "0.001")
+            elif platform == "mlu" and model == MODELS["llava"]:
+                extra["LIGHTLLM_MLU_SHORT_MHA"] = "1"
+                set_value("--schedule_time_interval", "0.001")
+                args.append("--enable_prefill_cudagraph")
+                set_value("--prefill_cudagraph_max_handle_token", 2048)
+            elif platform == "mlu" and model == MODELS["minicpm"]:
+                set_value("--schedule_time_interval", "0.001")
     elif platform == "mlu":
         extra.update(DISABLE_GPU_TENSOR_CACHE="1", LIGHTLLM_VIT_MLUGRAPH="1" if profile != "eager" else "0")
         set_value("--llm_prefill_att_backend", "sdpa")

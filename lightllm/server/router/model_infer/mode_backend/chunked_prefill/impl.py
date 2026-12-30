@@ -31,7 +31,10 @@ class ChunkedPrefillBackend(ModeBackend):
         # 用于控制每一步是执行prefill 和 decode 还是跳过
         self.control_state_machine = ControlState()
         self.idle_poll_interval = 0.02
-        if get_env_start_args().hardware_platform == "mlu" and os.getenv("LIGHTLLM_PLATFORM_PERF") == "1":
+        platform = get_env_start_args().hardware_platform
+        if os.getenv("LIGHTLLM_PLATFORM_PERF") == "1" and (
+            platform == "mlu" or (platform == "maca" and os.getenv("LIGHTLLM_MACA_FAST_IDLE") == "1")
+        ):
             self.idle_poll_interval = 0.001
 
         # 在 mtp 模式下切换绑定的prefill 和 decode 函数

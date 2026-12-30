@@ -75,6 +75,24 @@ entry point and uses 16 linear attention cache slots. MLU selects `fa3` for
 decode, which dispatches single-token pages to Triton. Use the multimodal
 profiles for image inputs and accuracy checks.
 
+### Optional text latency profile
+
+Use `--profile text-latency` with the same text workload and model selectors.
+The original `text-benchmark` settings remain available. Do not use the
+latency profile to compare multimodal accuracy.
+
+| Platform | Model | Changes from text-benchmark |
+| --- | --- | --- |
+| MACA | All three | 1 ms scheduler interval and 1 ms idle polling instead of 20 ms |
+| MLU | LLaVA | 1 ms scheduler, short MHA and prefill graph for up to 2048 tokens |
+| MLU | MiniCPM | 1 ms scheduler, retaining SDPA prefill |
+| MLU | InternVL3.5-8B-HF | Original settings |
+
+Fast polling can increase idle CPU activity. On MLU, prefill graphs are
+limited to LLaVA in this profile. Compare the response text, TTFT and TPOT
+percentiles and aggregate throughput before selecting a profile. A lower
+median TTFT can coincide with higher tail latency or slower decoding.
+
 ## MLU LLaVA short-context attention
 
 The performance profile sets `LIGHTLLM_MLU_SHORT_MHA=1` and limits decode
@@ -131,7 +149,7 @@ positive shared-memory hints under the lock. MACA also pins decode metadata
 and skips identity operations for plain greedy sampling. Mixed or constrained
 batches keep normal sampling. Decode parameter fusion uses the shared Triton
 kernel independently of the performance profile.
-On MLU, the router interval is 3 ms and the idle worker polls every millisecond.
+On MLU, the default accelerated router interval is 3 ms and the idle worker polls every millisecond.
 MiniCPM caches up to four visual graphs per model by device, dtype, packed
 shape and segment layout. Set `LIGHTLLM_VIT_MLUGRAPH_CACHE` to adjust capacity.
 

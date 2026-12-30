@@ -6,7 +6,8 @@ from pathlib import Path
 import pytest
 
 LAUNCHER = Path(__file__).resolve().parents[2] / "tools" / "multimodal_perf.py"
-configure = runpy.run_path(str(LAUNCHER))["configure"]
+launcher = runpy.run_path(str(LAUNCHER))
+configure = launcher["configure"]
 
 
 def command(platform):
@@ -172,3 +173,39 @@ def test_text_benchmark_requires_supported_model_and_platform():
             configure(command(platform) + ["--model_name", model], "text-benchmark")
     with pytest.raises(ValueError):
         configure(command("mlu") + ["--model_name", "OpenGVLab/InternVL3_5-8B-HF"], "performance")
+
+
+@pytest.mark.parametrize("platform", ("maca", "mlu"))
+@pytest.mark.parametrize("model", ("llava", "internvl-8b", "minicpm"))
+def test_text_latency_is_opt_in(platform, model):
+    name = launcher["MODELS"][model]
+    cmd = command(platform) + ["--model_name", name]
+    original, original_env = configure(cmd, "text-benchmark")
+    latency, env = configure(cmd, "text-latency")
+    assert "--disable_dynamic_prompt_cache" in latency
+    graph = platform == "mlu" and model == "llava"
+    assert ("--enable_prefill_cudagraph" in latency) == graph
+    if graph:
+        assert latency[latency.index("--prefill_cudagraph_max_handle_token") + 1] == "2048"
+    assert env["PAGE_SIZE"] == original_env["PAGE_SIZE"]
+    for flag in (
+        "--llm_prefill_att_backend",
+        "--llm_decode_att_backend",
+        "--graph_max_batch_size",
+        "--graph_max_len_in_batch",
+    ):
+        assert latency[latency.index(flag) + 1] == original[original.index(flag) + 1]
+    assert "LIGHTLLM_MACA_FAST_IDLE" not in original_env
+    assert ("LIGHTLLM_MACA_FAST_IDLE" in env) == (platform == "maca")
+    assert ("LIGHTLLM_MLU_SHORT_MHA" in env) == graph
+    expected = "0.003" if platform == "mlu" and model == "internvl-8b" else "0.001"
+    assert latency[latency.index("--schedule_time_interval") + 1] == expected
+
+
+def test_text_latency_rejects_unsupported_configurations():
+    model = ["--model_name", "openbmb/MiniCPM-V-4.6"]
+    for platform in ("cuda", "ascend"):
+        with pytest.raises(ValueError):
+            configure(command(platform) + model, "text-latency")
+    with pytest.raises(ValueError):
+        configure(command("maca") + model + ["--dp", "2"], "text-latency")
