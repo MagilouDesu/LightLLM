@@ -25,7 +25,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers.activations import ACT2FN
 
+from lightllm.common.basemodel.attention_vit.sdpa.fp import SdpaVitAttBackend
 from lightllm.models.visual_utils import VisualDeviceMixin
+from lightllm.server.visualserver import get_vit_attn_backend
+from lightllm.utils.device_utils import is_corex
 from lightllm.server.multimodal_params import ImageItem
 from lightllm.server.embed_cache.utils import read_shm, get_shm_name_data
 from lightllm.models.qwen2_vl.vision_process import resize_image, Qwen2VLImageProcessor
@@ -64,13 +67,18 @@ class Qwen3VLPatchEmbed(nn.Module):
 
         kernel_size = [temporal_patch_size, patch_size, patch_size]
         self.proj = nn.Conv3d(in_channels, embed_dim, kernel_size=kernel_size, stride=kernel_size, bias=True)
-        # Convert weight to channels_last_3d for cuDNN optimization (~10% extra speedup)
-        self.proj.weight.data = self.proj.weight.data.contiguous(memory_format=torch.channels_last_3d)
+        # CoreX 线性投影保留连续权重，避免每次展开时复制。其他后端保留卷积布局。
+        if not is_corex():
+            self.proj.weight.data = self.proj.weight.data.contiguous(memory_format=torch.channels_last_3d)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         target_dtype = self.proj.weight.dtype
         if hidden_states.dtype != target_dtype:
             hidden_states = hidden_states.to(target_dtype)
+        # 每个图块恰好覆盖一个卷积核，按原始通道顺序展开，避免 CoreX 在新图块数量下首次卷积的开销。
+        if is_corex() and hidden_states.is_cuda and target_dtype == torch.bfloat16:
+            weight = self.proj.weight.flatten(1)
+            return F.linear(hidden_states.reshape(-1, weight.shape[1]), weight, self.proj.bias)
         hidden_states = hidden_states.view(
             -1, self.in_channels, self.temporal_patch_size, self.patch_size, self.patch_size
         )
@@ -141,6 +149,7 @@ class Qwen3VisionTransformerPretrainedModel(VisualDeviceMixin, nn.Module):
         super().__init__()
         self.data_type = kvargs.get("data_type", "bfloat16")
 
+        self.yield_to_text = None
         self.depth = depth
         self.out_hidden_size = out_hidden_size
         self.hidden_size = hidden_size
@@ -207,6 +216,8 @@ class Qwen3VisionTransformerPretrainedModel(VisualDeviceMixin, nn.Module):
         return
 
     def concat_img_embed_and_deepstack_features(self, image_embed, deepstack_feature_lists, valid_ids):
+        if is_corex() and not deepstack_feature_lists:
+            return image_embed.unsqueeze(1), valid_ids
         all_chunks = []
 
         for start, end in valid_ids:
@@ -343,7 +354,21 @@ class Qwen3VisionTransformerPretrainedModel(VisualDeviceMixin, nn.Module):
         patch_pos_embeds = torch.cat(patch_pos_embeds_permute)
         return patch_pos_embeds
 
+    @staticmethod
+    def _yield_interval(patches: int) -> int:
+        # 小图连续执行，大图在嵌入后及每隔指定层数交还执行权。
+        if patches < 1536:
+            return 0
+        return 1 if patches >= 7000 else 2 if patches >= 4000 else 4
+
     def forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, **kwargs) -> torch.Tensor:
+        # CoreX 的 SDPA 在 CPU 上读取每帧的起止位置。保留预处理生成的网格，
+        # 让序列边界也在 CPU 上生成，避免每个视觉层都从设备回拷。
+        corex_sdpa = is_corex() and get_vit_attn_backend() is SdpaVitAttBackend._vit_att_fwd
+        if corex_sdpa:
+            grid_thw = grid_thw.cpu()
+        else:
+            grid_thw = self.move_to_infer_device(grid_thw)
         hidden_states = self.patch_embed(hidden_states)
         pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
         hidden_states = hidden_states + pos_embeds
@@ -353,10 +378,15 @@ class Qwen3VisionTransformerPretrainedModel(VisualDeviceMixin, nn.Module):
             dim=0,
             dtype=torch.int32,
         )
-        cu_seqlens = self.move_to_infer_device(F.pad(cu_seqlens, (1, 0), value=0))
+        cu_seqlens = F.pad(cu_seqlens, (1, 0), value=0)
         max_seqlen = (cu_seqlens[1:] - cu_seqlens[:-1]).max().item()
+        if corex_sdpa:
+            cu_seqlens = cu_seqlens.tolist()
+        interval = self._yield_interval(hidden_states.shape[0]) if self.yield_to_text is not None else 0
         deepstack_feature_lists = []
         for layer_num, blk in enumerate(self.blocks):
+            if interval and layer_num % interval == 0:
+                self.yield_to_text()
             hidden_states = blk(
                 hidden_states,
                 cu_seqlens=cu_seqlens,
@@ -374,7 +404,12 @@ class Qwen3VisionTransformerPretrainedModel(VisualDeviceMixin, nn.Module):
 
         return hidden_states, deepstack_feature_lists
 
-    def encode(self, images: List[ImageItem]):
+    def prepare_image(self, img: ImageItem):
+        image_data = read_shm(get_shm_name_data(img.uuid))
+        with Image.open(BytesIO(image_data)) as image:
+            return self.processor.prepare_image(image)
+
+    def encode(self, images: List[ImageItem], prepared=None):
         img_tensors = []
         valid_ids = []
         valid_id = 0
@@ -383,8 +418,7 @@ class Qwen3VisionTransformerPretrainedModel(VisualDeviceMixin, nn.Module):
         for i, img in enumerate(images):
             if isinstance(img, ImageItem):
                 uuids.append(img.uuid)
-                image_data = read_shm(get_shm_name_data(img.uuid))
-                image_data = Image.open(BytesIO(image_data))
+                image_data = self.prepare_image(img) if prepared is None else prepared[i]
                 pixel_values, image_grid_thw = self.processor.preprocess(image_data)
 
                 img_tensors.append(pixel_values)
@@ -401,13 +435,14 @@ class Qwen3VisionTransformerPretrainedModel(VisualDeviceMixin, nn.Module):
         if len(img_tensors) <= 0:
             return None
 
-        imgs = torch.cat(img_tensors, dim=0)
-        grid_thw = torch.cat(img_grids, dim=0)
+        if is_corex() and len(img_tensors) == 1:
+            imgs, grid_thw = img_tensors[0], img_grids[0]
+        else:
+            imgs = torch.cat(img_tensors, dim=0)
+            grid_thw = torch.cat(img_grids, dim=0)
 
-        pixel_values, image_grid_thw = self.move_to_infer_device(
-            imgs, grid_thw, dtype=(self.data_type, None)
-        )
-        img_embeds, deepstack_feature_lists = self.forward(pixel_values, grid_thw=image_grid_thw)
+        pixel_values = self.move_to_infer_device(imgs, dtype=self.data_type)
+        img_embeds, deepstack_feature_lists = self.forward(pixel_values, grid_thw=grid_thw)
         all_img_embeds_df, valid_ids = self.concat_img_embed_and_deepstack_features(
             img_embeds, deepstack_feature_lists, valid_ids
         )
