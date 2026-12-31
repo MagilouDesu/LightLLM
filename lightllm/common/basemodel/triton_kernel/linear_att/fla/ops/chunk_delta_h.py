@@ -17,9 +17,17 @@ from .index import prepare_chunk_indices, prepare_chunk_offsets
 from .op import exp, safe_exp
 from .utils import low_shared_mem
 from lightllm.common.triton_utils.autotuner import autotune
-from lightllm.utils.device_utils import is_maca
+from lightllm.utils.device_utils import is_corex, is_maca
 
 NUM_WARPS = [2, 4, 8, 16]
+
+
+@triton.jit
+def _store_state_tile(dst, tile, i_v, row: tl.constexpr, K: tl.constexpr, V: tl.constexpr, BV: tl.constexpr):
+    ptr = tl.make_block_ptr(dst, (K, V), (V, 1), (row, i_v * BV), (64, BV), (1, 0))
+    stored = tile.to(ptr.dtype.element_ty)
+    tl.store(ptr, stored, boundary_check=(0, 1))
+    return stored.to(tl.float32)
 
 
 @triton.heuristics(
@@ -32,7 +40,7 @@ NUM_WARPS = [2, 4, 8, 16]
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
     }
 )
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T", "save_at"])
 def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     k,
     v,
@@ -46,6 +54,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     cu_seqlens,
     chunk_offsets,
     state_indices,
+    snapshot,
+    save_at,
     T,
     H: tl.constexpr,
     Hg: tl.constexpr,
@@ -122,6 +132,18 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
 
     # main recurrence
     for i_t in range(NT):
+        # 块首的累加器仍是 FP32，写入 h 后已经按输入精度舍入。
+        if snapshot is not None:
+            if i_t * BT == save_at:
+                dst = snapshot + i_h * K * V
+                # 模拟分段时先按缓存精度写回、再以 FP32 读取，保持后缀递推一致。
+                b_h1 = _store_state_tile(dst, b_h1, i_v, 0, K, V, BV)
+                if K > 64:
+                    b_h2 = _store_state_tile(dst, b_h2, i_v, 64, K, V, BV)
+                if K > 128:
+                    b_h3 = _store_state_tile(dst, b_h3, i_v, 128, K, V, BV)
+                if K > 192:
+                    b_h4 = _store_state_tile(dst, b_h4, i_v, 192, K, V, BV)
         p_h1 = tl.make_block_ptr(h + i_t * stride_h, (K, V), (V, 1), (0, i_v * BV), (64, BV), (1, 0))
         tl.store(p_h1, b_h1.to(p_h1.dtype.element_ty), boundary_check=(0, 1))
         if K > 64:
@@ -222,17 +244,13 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             b_h4 += tl.dot(b_k, b_v)
     # epilogue
     if STORE_FINAL_STATE:
-        p_ht = tl.make_block_ptr(ht, (K, V), (V, 1), (0, i_v * BV), (64, BV), (1, 0))
-        tl.store(p_ht, b_h1.to(p_ht.dtype.element_ty), boundary_check=(0, 1))
+        _store_state_tile(ht, b_h1, i_v, 0, K, V, BV)
         if K > 64:
-            p_ht = tl.make_block_ptr(ht, (K, V), (V, 1), (64, i_v * BV), (64, BV), (1, 0))
-            tl.store(p_ht, b_h2.to(p_ht.dtype.element_ty), boundary_check=(0, 1))
+            _store_state_tile(ht, b_h2, i_v, 64, K, V, BV)
         if K > 128:
-            p_ht = tl.make_block_ptr(ht, (K, V), (V, 1), (128, i_v * BV), (64, BV), (1, 0))
-            tl.store(p_ht, b_h3.to(p_ht.dtype.element_ty), boundary_check=(0, 1))
+            _store_state_tile(ht, b_h3, i_v, 128, K, V, BV)
         if K > 192:
-            p_ht = tl.make_block_ptr(ht, (K, V), (V, 1), (192, i_v * BV), (64, BV), (1, 0))
-            tl.store(p_ht, b_h4.to(p_ht.dtype.element_ty), boundary_check=(0, 1))
+            _store_state_tile(ht, b_h4, i_v, 192, K, V, BV)
 
 
 def _get_chunk_delta_h_configs():
@@ -292,6 +310,7 @@ def chunk_gated_delta_rule_fwd_h(
     cu_seqlens: torch.LongTensor | None = None,
     state_indices: torch.Tensor | None = None,
     run_config=None,
+    checkpoint: tuple[int, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # This kernel is slightly different from fla to support Q/K with different head numbers.
     # In fla, Q/K always have the same head number, so Hg is always equal to H.
@@ -333,6 +352,14 @@ def chunk_gated_delta_rule_fwd_h(
     grid = (triton.cdiv(V, BV), N * H)
     launch_kwargs = {"pipeline": "cpasync"} if is_maca() else {}
 
+    # CoreX 的常规预热和中间快照使用同一个内核，负偏移不会触发写入。
+    snapshot = initial_state if is_corex() and state_indices is not None else None
+    save_at = -1
+    if checkpoint is not None:
+        save_at, snapshot = checkpoint
+        assert N == 1 and 0 < save_at < T and save_at % BT == 0
+        assert snapshot.is_contiguous() and snapshot.shape == (H, K, V)
+
     chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](
         k=k,
         v=u,
@@ -346,6 +373,8 @@ def chunk_gated_delta_rule_fwd_h(
         cu_seqlens=cu_seqlens,
         chunk_offsets=chunk_offsets,
         state_indices=state_indices,
+        snapshot=snapshot,
+        save_at=save_at,
         T=T,
         H=H,
         Hg=Hg,

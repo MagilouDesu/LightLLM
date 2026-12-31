@@ -68,6 +68,11 @@ class NoQuantization(QuantizationMethod):
 @QUANTMETHODS.register("none", platform="corex")
 class CorexNoQuantization(NoQuantization):
 
+    def _linear(self, x, weight, bias, out):
+        import ixformer.inference.functions as ixf
+
+        return ixf.linear(x, weight, bias=bias, output=out)
+
     def apply(
         self,
         input_tensor: torch.Tensor,
@@ -88,7 +93,6 @@ class CorexNoQuantization(NoQuantization):
                 bias=bias,
             )
         from lightllm.common.basemodel.layer_infer.cache_tensor_manager import g_cache_manager
-        import ixformer.inference.functions as ixf
 
         if out is None:
             shape = (input_tensor.shape[0], weight.shape[0])
@@ -96,4 +100,21 @@ class CorexNoQuantization(NoQuantization):
                 out = g_cache_manager.alloc_tensor(shape, input_tensor.dtype, device=input_tensor.device)
             else:
                 out = torch.empty(shape, dtype=input_tensor.dtype, device=input_tensor.device)
-        return ixf.linear(input_tensor, weight, bias=bias, output=out)
+        return self._linear(input_tensor, weight, bias, out)
+
+
+@QUANTMETHODS.register("none-gemm", platform="corex")
+class CorexGemmNoQuantization(CorexNoQuantization):
+    """固定使用 ixFormer 的 GEMM，避免小批次切换到 GEMV 后改变舍入结果。"""
+
+    def __init__(self):
+        super().__init__()
+        import ixformer._C as ops
+        from ixformer.core import config
+
+        self._gemm = torch.ops._ixformer_C.linear if config.IXFORMER_USE_TORCH_OPS else ops.infer.linear
+
+    def _linear(self, x, weight, bias, out):
+        if x.shape[0] == 0:
+            return out
+        return self._gemm(x.contiguous(), weight.contiguous(), -1, bias, out, False)

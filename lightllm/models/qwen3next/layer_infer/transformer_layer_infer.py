@@ -240,9 +240,10 @@ class Qwen3NextTransformerLayerInfer(LlamaTransformerLayerInfer):
         ) and can_use_npu_w8a8_mm_all_reduce(input.shape[0], infer_state):
             return npu_w8a8_mm_all_reduce(input, layer_weight.o_proj, infer_state)
 
-        o_tensor = layer_weight.o_proj.mm(input)
-        o_tensor = self._tpsp_reduce(input=o_tensor, infer_state=infer_state)
-        return o_tensor
+        return self._project_and_reduce_o(input, projection, infer_state)
+
+    def _project_and_reduce_o(self, input, projection, infer_state):
+        return self._tpsp_reduce(input=projection.mm(input), infer_state=infer_state)
 
     def _linear_prefill_cuda_graph_wrapper(
         self,

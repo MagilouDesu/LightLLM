@@ -20,6 +20,7 @@ from lightllm.common.basemodel.triton_kernel.linear_att.fla.ops import (
     fused_recurrent_gated_delta_rule,
 )
 from lightllm.common.basemodel.triton_kernel.linear_att.fla.ops.index import chunk_layout
+from lightllm.common.basemodel.triton_kernel.linear_att.fla.ops.l2norm import USE_DEFAULT_FLA_NORM, pack_qkv_l2norm
 
 if TYPE_CHECKING:
     from lightllm.common.basemodel.basemodel import TpPartBaseModel
@@ -113,6 +114,7 @@ class LinearAttPrefillAttState(BasePrefillAttState):
     b_conv_buffer_idx: torch.Tensor = None
     b_ssm_buffer_idx: torch.Tensor = None
     chunk_indices: torch.Tensor = None
+    snapshot = None
     has_initial_state: torch.Tensor = None
 
     def init_state(self):
@@ -168,6 +170,9 @@ class LinearAttPrefillAttState(BasePrefillAttState):
         layer_weight: "Qwen3NextTransformerLayerWeight",
     ):
         g, beta = fused_gdn_gating(layer_weight.linear_A_log.weight, a, b, layer_weight.linear_dt_bias.weight)
+        checkpoint = None
+        if self.snapshot is not None:
+            checkpoint = self.snapshot.capture_gdn(layer_weight.layer_num_, mixed_qkv)
         mixed_qkv = mixed_qkv.transpose(0, 1)
 
         backend: LinearAttBackend = self.backend
@@ -185,7 +190,14 @@ class LinearAttPrefillAttState(BasePrefillAttState):
         )
         mixed_qkv = out_tensor.transpose(0, 1)
 
-        query, key, value = backend._rearrange_mixed_qkv(mixed_qkv)
+        # CoreX 分块预填充直接生成连续的 Q、K、V，避免逐个拷贝后再归一化。
+        packed = self.chunk_indices is not None and not USE_DEFAULT_FLA_NORM
+        if packed:
+            query, key, value = pack_qkv_l2norm(
+                mixed_qkv, backend.tp_num_k_heads, backend.head_k_dim, backend.tp_num_v_heads, backend.head_v_dim
+            )
+        else:
+            query, key, value = backend._rearrange_mixed_qkv(mixed_qkv)
         inputs = dict(
             q=query,
             k=key,
@@ -213,7 +225,8 @@ class LinearAttPrefillAttState(BasePrefillAttState):
                 initial_state=ssm_states,
                 state_indices=self.b_ssm_buffer_idx,
                 output_final_state=True,
-                use_qk_l2norm_in_kernel=True,
+                use_qk_l2norm_in_kernel=not packed,
+                checkpoint=checkpoint,
             )
             return output
 
