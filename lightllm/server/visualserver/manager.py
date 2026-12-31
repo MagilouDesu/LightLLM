@@ -18,6 +18,7 @@ from lightllm.server.multimodal_params import MultimodalParams, ImageItem
 from .model_infer import start_model_process, VisualModelRpcClient
 from lightllm.common.basemodel.attention_vit.create_utils import init_vit_att_backend
 from lightllm.utils.log_utils import init_logger
+from lightllm.utils.device_utils import is_corex
 from lightllm.utils.graceful_utils import graceful_registry
 from lightllm.utils.process_check import start_parent_check_thread
 from lightllm.utils.envs_utils import get_unique_server_name
@@ -26,6 +27,14 @@ from rpyc.utils.classic import obtain
 
 
 logger = init_logger(__name__)
+
+
+class _ImageEvent(threading.Event):
+    failed = False
+
+    def fail(self):
+        self.failed = True
+        self.set()
 
 
 class VisualManager:
@@ -128,45 +137,52 @@ class VisualManager:
     async def handle_group_indexes(self, group_req_indexes: GroupReqIndexes):
         images_need_infer = self.get_need_infer_images(group_req_indexes)
 
-        if len(images_need_infer) == 0:
-            self.send_to_next_module.send_pyobj(group_req_indexes, protocol=pickle.HIGHEST_PROTOCOL)
-            return
-        else:
-            await self.handle_images(images_need_infer)
-            self.send_to_next_module.send_pyobj(group_req_indexes, protocol=pickle.HIGHEST_PROTOCOL)
-            return
+        if images_need_infer and not await self.handle_images(images_need_infer):
+            # 失败组也走路由的中止流程，由下游统一释放共享请求和缓存。
+            logger.error(f"Vision inference failed, aborting request group {group_req_indexes.group_req_id}")
+            for index in group_req_indexes.shm_req_indexes:
+                req = self.shm_req_manager.get_req_obj_by_index(index)
+                req.is_aborted = True
+                self.shm_req_manager.put_back_req_obj(req)
+        self.send_to_next_module.send_pyobj(group_req_indexes, protocol=pickle.HIGHEST_PROTOCOL)
 
-    async def handle_images(self, images_need_infer: List[ImageItem]):
+    async def handle_images(self, images_need_infer: List[ImageItem]) -> bool:
         if not hasattr(self, "cur_dp_index"):
             self.cur_dp_index = 0
 
         dp_to_handle_images = collections.defaultdict(list)
+        event_type = _ImageEvent if is_corex() else threading.Event
         for image in images_need_infer:
             self.cur_dp_index += 1
             select_dp = self.cur_dp_index % self.vit_dp
-            dp_to_handle_images[select_dp].append((image, threading.Event()))
+            dp_to_handle_images[select_dp].append((image, event_type()))
 
-        taskes = []
-        for dp_index in range(self.vit_dp):
-            _images = dp_to_handle_images[dp_index]
-            if _images:
-                taskes.append(
-                    self.infer_images(dp_index, images=[e[0] for e in _images], events=[e[1] for e in _images])
-                )
+        tasks = [
+            self.infer_images(dp_index, images=[img for img, _ in batch], events=[ev for _, ev in batch])
+            for dp_index, batch in dp_to_handle_images.items()
+        ]
 
         async with self.lock:
             try:
-                await asyncio.gather(*taskes)
+                await asyncio.gather(*tasks)
             except BaseException as e:
                 logger.exception(str(e))
                 raise e
 
-        # 等待推理通知已经 ok
-        for dp_index in range(self.vit_dp):
-            _images = dp_to_handle_images[dp_index]
-            if _images:
-                await asyncio.to_thread(_images[-1][1].wait)
-        return
+        def wait_for_images():
+            # 交接失败的通知可能早于前一张图的缓存写回。整组完成后才能释放缓存。
+            success = True
+            for batch in dp_to_handle_images.values():
+                if event_type is threading.Event:
+                    batch[-1][1].wait()
+                    continue
+                for _, event in batch:
+                    event.wait()
+                    if event.failed:
+                        success = False
+            return success
+
+        return await asyncio.to_thread(wait_for_images)
 
     async def infer_images(self, dp_index: int, images, events):
         taskes = []

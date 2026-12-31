@@ -400,7 +400,7 @@ class InferenceContext:
             )
         return self.req_manager.mem_manager.allocator.can_use_mem_size + radix_cache_unref_token_num
 
-    def copy_linear_att_state_to_cache_buffer(self, b_req_idx: torch.Tensor, reqs: List["InferReq"]):
+    def copy_linear_att_state_to_cache_buffer(self, b_req_idx: torch.Tensor, reqs: List["InferReq"], snapshot=None):
         """
         该函数用于在线性混合模型prefill后,如果存在大页匹配的情况下，将线性层状态复制到
         """
@@ -445,38 +445,31 @@ class InferenceContext:
 
         assert not self.args.disable_chunked_prefill, "chunked prefill mode must be enabled for linear att mixed model"
 
-        # tail small page 的linear att 状态的存储
+        buffers = self.radix_cache.linear_att_small_page_buffers
         for req in reqs:
-            # 判断本次prefill 完以后 kv 的长度是否到达linear att 块存储的临界点。
-            if req.get_chuncked_input_token_len() == req.linear_att_cache_len:
-                assert req.tail_linear_att_small_page_buffer_id is None
-                if req.linear_att_cache_len % big_page_token_num != 0:
-                    self.radix_cache.free_one_small_page_linear_att_buffer()
-                    req.tail_linear_att_small_page_buffer_id = (
-                        self.radix_cache.linear_att_small_page_buffers.alloc_one_state_cache()
-                    )
-                    if req.tail_linear_att_small_page_buffer_id is not None:
-                        conv_src_idx = req.req_idx
-                        if self.req_manager.linear_config.conv_state_feat_last():
-                            committed = self.req_manager.linear_config.conv_kernel_size - 1
-                            gpu_conv_state = self.req_manager.req_to_conv_state.buffer[
-                                :, conv_src_idx, :committed, :
-                            ]
-                        else:
-                            conv_cache_width = self.req_manager.linear_config.get_conv_state_shape()[-1]
-                            gpu_conv_state = self.req_manager.req_to_conv_state.buffer[
-                                :, conv_src_idx, ..., :conv_cache_width
-                            ]
-                        gpu_ssm_state = self.req_manager.ssm_checkpoints[:, req.req_idx]
-                        dst_buffer_idx = req.tail_linear_att_small_page_buffer_id
-
-                        dst_conv_state, dst_ssm_state = self.radix_cache.linear_att_small_page_buffers.get_state_cache(
-                            buffer_idx=dst_buffer_idx
-                        )
-                        # TODO 对于非连续对象调用 copy_ 效率并不高
-                        self.radix_cache.linear_att_small_page_buffers.save_histories(conv_src_idx, dst_buffer_idx)
-                        dst_conv_state.copy_(gpu_conv_state, non_blocking=True)
-                        dst_ssm_state.copy_(gpu_ssm_state, non_blocking=True)
+            if snapshot is None and req.get_chuncked_input_token_len() != req.linear_att_cache_len:
+                continue
+            assert req.tail_linear_att_small_page_buffer_id is None
+            if req.linear_att_cache_len % big_page_token_num == 0:
+                continue
+            self.radix_cache.free_one_small_page_linear_att_buffer()
+            slot = buffers.alloc_one_state_cache()
+            if slot is None:
+                continue
+            req.tail_linear_att_small_page_buffer_id = slot
+            dst_conv, dst_ssm = buffers.get_state_cache(slot)
+            if snapshot is not None:
+                assert len(reqs) == 1 and snapshot.length == req.linear_att_cache_len
+                for history, cache in buffers.histories:
+                    cache[slot].copy_(snapshot.histories[history])
+                conv, ssm = snapshot.conv, snapshot.ssm
+            else:
+                buffers.save_histories(req.req_idx, slot)
+                _, rows, cols = dst_conv.shape
+                conv = self.req_manager.req_to_conv_state.buffer[:, req.req_idx, :rows, :cols]
+                ssm = self.req_manager.ssm_checkpoints[:, req.req_idx]
+            dst_conv.copy_(conv, non_blocking=True)
+            dst_ssm.copy_(ssm, non_blocking=True)
         return
 
 
@@ -545,6 +538,8 @@ class InferSamplingParams:
 
 
 class InferReq:
+    merge_image_tail = False
+
     class _CpuCacheTaskStatus(enum.Enum):
         NOT_STARTED = 0
         RUNNING = 1
@@ -570,6 +565,7 @@ class InferReq:
     ):
         self.args = get_env_start_args()
         self.req_id = req_id
+        self.chunked_prefill_size = self.args.chunked_prefill_size
         self.req_idx = req_idx
         self.shm_index = shm_index
         self.multimodal_params = multimodal_params
@@ -915,7 +911,7 @@ class InferReq:
 
     def get_chuncked_input_token_len(self):
         chunked_start = self.cur_kv_len
-        chunked_end = min(self.get_cur_total_len(), chunked_start + self.args.chunked_prefill_size)
+        chunked_end = min(self.get_cur_total_len(), chunked_start + self.chunked_prefill_size)
         if self.prefix_hashes:
             stride = g_infer_context.state_prefix_cache.stride
             next_block = chunked_start // stride + 1
@@ -926,12 +922,15 @@ class InferReq:
     def get_chuncked_input_token_len_for_linear_att(self):
         big_page_token_num = self.args.linear_att_hash_page_size * self.args.linear_att_page_block_num
         chunked_start = self.cur_kv_len
-        chunked_end = chunked_start + self.args.chunked_prefill_size
+        chunked_end = chunked_start + self.chunked_prefill_size
         big_page_end = ((chunked_start // big_page_token_num) + 1) * big_page_token_num
         total_end = self.get_cur_total_len()
         end = min(total_end, chunked_end, big_page_end)
         if chunked_start < self.linear_att_cache_len < end:
-            end = self.linear_att_cache_len
+            # 大页仍在上方截断。只有完整尾段能入批且分界落在 GDN 块首时才能跨过小页。
+            offset = self.linear_att_cache_len - chunked_start
+            if not (self.merge_image_tail and end == total_end and offset % 64 == 0):
+                end = self.linear_att_cache_len
         return end
 
     def set_next_gen_token_id(self, next_token_id: int, logprob: float, output_len: int, rank: int = -1):

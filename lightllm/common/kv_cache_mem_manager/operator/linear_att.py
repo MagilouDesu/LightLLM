@@ -482,6 +482,30 @@ def _copy_corex_paged_kv(k_cache: torch.Tensor, v_cache: torch.Tensor, src: torc
 
 class CoreXLinearAttMemOperator(LinearAttMemOperator):
 
+    def warmup_cache_copy(self, req_manager, cpu_cache_client):
+        from lightllm.common.basemodel.triton_kernel.linear_att_copy import copy_linear_att_state_to_kv_buffer
+
+        mem = self.mem_manager
+        buffers = mem.linear_att_big_page_buffers
+        # 用真实缓存的布局预热。负页号让内核在读写数据前退出，KV 只在保留槽内自拷贝。
+        slot = torch.full((1,), mem.HOLD_TOKEN_MEMINDEX, dtype=torch.int32, device=mem.target_device)
+        invalid = torch.full_like(slot, -1)
+        self.copy_mem_to_mem(slot, slot)
+        copy_linear_att_state_to_kv_buffer(
+            invalid, invalid, req_manager.req_to_conv_state.buffer, req_manager.ssm_checkpoints,
+            buffers.conv_state_cache.buffer, buffers.ssm_state_cache.buffer,
+        )
+        if cpu_cache_client is not None:
+            from lightllm.common.basemodel.triton_kernel.corex_linear_cpu_cache import copy_corex_cpu_pages
+
+            cache, = cpu_cache_client.cpu_kv_cache_tensor
+            # 卸载和回迁的 ready 分别为布尔张量和 None，Triton 会生成不同的内核。
+            for ready in (torch.ones_like(slot, dtype=torch.bool), None):
+                copy_corex_cpu_pages(
+                    mem, req_manager, buffers, invalid, slot, invalid, ready, cache,
+                    get_current_rank_in_dp(), get_env_start_args().cpu_cache_token_page_size,
+                )
+
     def copy_kv_to_mem_manager(self, layer_index: int, mem_index: torch.Tensor, kv: torch.Tensor):
         if mem_index.numel() == 0:
             return
