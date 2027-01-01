@@ -102,3 +102,62 @@ def apply_rotary_pos_emb_triton(
     )
 
     return y.to(orig_dtype)
+
+
+@triton.jit
+def _rotate_head(src, col, partner, cos, sin, mask, first, HALF: tl.constexpr):
+    x = tl.load(src + col, mask, other=0.0).to(tl.float32)
+    other = tl.load(src + partner, mask, other=0.0).to(tl.float32)
+    rotated = tl.where(col < HALF, -other, other)
+    # 对齐 CoreX 原 rotary_kernel 展开四个头时的乘加顺序，避免 BF16 舍入差异逐层放大。
+    return tl.where(first, tl.fma(rotated, sin, x * cos), tl.fma(x, cos, rotated * sin))
+
+
+@triton.jit
+def _split_rotary_pad_kernel(
+    qkv,
+    cos,
+    sin,
+    q,
+    k,
+    v,
+    cos_stride,
+    sin_stride,
+    HEADS: tl.constexpr,
+    DIM: tl.constexpr,
+    PADDED: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    lane = tl.arange(0, 4)[:, None]
+    head = tl.program_id(1) * 4 + lane
+    col = tl.arange(0, BLOCK)[None, :]
+    half = DIM // 2
+    partner = tl.where(col < half, col + half, col - half)
+    # 二维位置编码的行宽可能比半个头多一列，按实际行步长定位。
+    pos = tl.where(col < half, col, col - half)
+    c = tl.load(cos + row * cos_stride + pos, col < DIM, other=0.0).to(tl.float32)
+    s = tl.load(sin + row * sin_stride + pos, col < DIM, other=0.0).to(tl.float32)
+    src = qkv + (row * 3 * HEADS + head) * DIM
+    valid = (head < HEADS) & (col < DIM)
+    # 原算子会将尾组越界的头映射回首头，因此只有完整组的首头使用第一种乘加顺序。
+    first = (lane == 0) & (head + 3 < HEADS)
+    q_rot = _rotate_head(src, col, partner, c, s, valid, first, half)
+    k_rot = _rotate_head(src + HEADS * DIM, col, partner, c, s, valid, first, half)
+    value = tl.load(src + 2 * HEADS * DIM + col, valid, other=0.0)
+    dst = (row * HEADS + head) * PADDED + col
+    write = (head < HEADS) & (col < PADDED)
+    tl.store(q + dst, q_rot, write)
+    tl.store(k + dst, k_rot, write)
+    tl.store(v + dst, value, write)
+
+
+def split_rotary_pad_qkv(qkv: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, padding: int):
+    """从打包的视觉投影一次写出补齐后的 Q、K、V，仅旋转 Q 和 K。"""
+    length, _, heads, dim = qkv.shape
+    padded = dim + padding
+    q, k, v = qkv.new_empty((3, length, heads, padded)).unbind(0)
+    _split_rotary_pad_kernel[(length, triton.cdiv(heads, 4))](
+        qkv, cos, sin, q, k, v, cos.stride(0), sin.stride(0), heads, dim, padded, triton.next_power_of_2(padded)
+    )
+    return q, k, v

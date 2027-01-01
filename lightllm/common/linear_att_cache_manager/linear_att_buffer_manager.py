@@ -94,3 +94,31 @@ class LinearAttCacheManager:
         self.ssm_state_cache.buffer.zero_()
         self.free_list = collections.deque(range(self.size - self.keep_num))
         return
+
+
+class LinearAttSnapshot:
+    """单请求合并尾块时，在原小页边界保存状态，当前请求继续使用末尾状态。"""
+
+    def __init__(self, manager, length, offset):
+        self.length = length
+        self.offset = offset
+        self.config = manager.linear_config
+        self.ssm = manager.req_to_ssm_state.buffer.new_empty(
+            self.config.linear_layer_num, *self.config.get_ssm_state_shape()
+        )
+        self.conv = manager.req_to_conv_state.buffer.new_empty(
+            self.config.linear_layer_num, *self.config.get_conv_state_shape()
+        )
+        self.histories = {}
+
+    def capture_gdn(self, layer, mixed_qkv):
+        index = self.config.get_linear_state_layer_index(layer)
+        window = self.conv.shape[-1]
+        self.conv[index].copy_(mixed_qkv[self.offset - window : self.offset].T)
+        return self.offset, self.ssm[index]
+
+    def capture_history(self, history, inputs):
+        # 环形缓冲区以绝对 token 位置取模，不能按本次分块的相对起点排列。
+        capacity = history.shape[1]
+        rows = inputs[self.offset - capacity : self.offset].reshape(capacity, -1)
+        self.histories[history] = torch.roll(rows, self.length % capacity, dims=0)

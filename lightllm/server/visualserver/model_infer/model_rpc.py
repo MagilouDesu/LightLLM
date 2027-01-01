@@ -1,4 +1,6 @@
 import os
+from contextlib import nullcontext
+from functools import partial
 import rpyc
 import torch
 import socket
@@ -17,6 +19,7 @@ from lightllm.models.gemma4.gemma4_visual import Gemma4VisionModel
 from lightllm.models.deepseek_v41.deepseek_v41_visual import DeepseekV41VisionModel
 from lightllm.models.vit.model import VisionTransformer
 from lightllm.platform import get_backend
+from lightllm.server.core.objs.corex_vision_sync import CorexVisionSync, VisionHandoffTimeout
 from lightllm.server.multimodal_params import MultimodalParams, ImageItem
 from lightllm.models.qwen2_vl.qwen2_visual import Qwen2VisionTransformerPretrainedModel
 from lightllm.models.qwen2_5_vl.qwen2_5_visual import Qwen2_5_VisionTransformerPretrainedModel
@@ -217,6 +220,11 @@ class VisualModelRpcServer(rpyc.Service):
 
     def _init_taskes(self):
         self.args = get_env_start_args()
+        self.vision_sync = CorexVisionSync.create(self.args, self.device_id)
+        self.prepare_image = None
+        if self.vision_sync is not None and isinstance(self.model, Qwen3VisionTransformerPretrainedModel):
+            self.prepare_image = self.model.prepare_image
+            self.model.yield_to_text = partial(self.vision_sync.yield_to_text, self.dp_rank_id, get_backend().runtime)
 
         # 异步队列, 用于接受任务
         self.infer_queue = queue.Queue()
@@ -249,10 +257,42 @@ class VisualModelRpcServer(rpyc.Service):
         self._store_thread.start()
         return
 
-    # @calculate_time(show=True, min_cost_ms=150)
+    def _fail_image(self, image):
+        self.sempare.release()
+        image.event.fail()
+
     @torch.no_grad()
-    def _forward(self, images: List[ImageItem]):
-        return self.model.encode(images)
+    def _encode_and_store(self, images: List[ImageItem]):
+        kwargs = {}
+        if self.prepare_image:
+            # 同一批可能来自多个请求。申请执行权前单独处理坏图，保留其他请求。
+            valid_images, prepared = [], []
+            for image in images:
+                try:
+                    prepared.append(self.prepare_image(image))
+                except Exception:
+                    logger.exception("Failed to prepare vision input")
+                    self._fail_image(image)
+                    continue
+                valid_images.append(image)
+            if not valid_images:
+                return
+            images = valid_images
+            kwargs["prepared"] = prepared
+
+        sync = self.vision_sync
+        try:
+            with sync.acquire(self.dp_rank_id, get_backend().runtime) if sync else nullcontext():
+                all_img_embeds, _, valid_ids = self.model.encode(images, **kwargs)
+                if self.is_visual_only_mode:
+                    self._store_to_afs(all_img_embeds, valid_ids, images)
+                else:
+                    self._store_to_cpu_cache(all_img_embeds, valid_ids, images)
+        except VisionHandoffTimeout:
+            # 交接只发生在缓存写回之前，设备执行或写回异常仍向上抛出。
+            logger.exception("CoreX vision handoff failed")
+            for image in images:
+                self._fail_image(image)
 
     def _get_image_items_from_infer_queue(self, max_num: int, force_same: bool = False) -> List[ImageItem]:
         """
@@ -319,13 +359,7 @@ class VisualModelRpcServer(rpyc.Service):
                 for image in images:
                     self._log_latency(image, stage="queue_cost_time")
 
-                # 执行任务: 调用父类的forward方法处理图像
-                all_img_embeds, uuids, valid_ids = self._forward(images)
-
-                if self.is_visual_only_mode:
-                    self._store_to_afs(all_img_embeds, valid_ids, images)
-                else:
-                    self._store_to_cpu_cache(all_img_embeds, valid_ids, images)
+                self._encode_and_store(images)
 
             except Exception as e:
                 logger.exception(str(e))

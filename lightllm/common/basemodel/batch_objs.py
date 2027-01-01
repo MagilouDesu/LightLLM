@@ -1,9 +1,13 @@
 import copy
 from dataclasses import dataclass, field
-from typing import Any, List, Optional
+from typing import TYPE_CHECKING, Any, List, Optional
 
 import torch
 from lightllm.utils.tensor_utils import tensor_to_no_ref_tensor
+
+
+if TYPE_CHECKING:
+    from lightllm.common.linear_att_cache_manager.linear_att_buffer_manager import LinearAttSnapshot
 
 
 @dataclass
@@ -75,6 +79,7 @@ class ModelInput:
 
     # 线性注意力与 QSA 共用路由侧的查询长度。
     prefill_q_lengths: Optional[tuple[int, ...]] = None
+    linear_att_snapshot: Optional["LinearAttSnapshot"] = None
 
     def to_device(self, device: torch.device):
         self.check_input()

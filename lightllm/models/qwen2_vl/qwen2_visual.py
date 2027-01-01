@@ -36,7 +36,9 @@ from lightllm.server.multimodal_params import ImageItem
 from lightllm.server.visualserver import get_vit_attn_backend
 from lightllm.models.qwen2_vl.vision_process import resize_image, Qwen2VLImageProcessor
 from lightllm.common.basemodel.layer_infer.cache_tensor_manager import g_cache_manager
-from lightllm.models.qwen2_vl.triton_kernel.rotary_pos_emb import apply_rotary_pos_emb_triton
+from lightllm.common.basemodel.attention_vit.sdpa.fp import SdpaVitAttBackend
+from lightllm.utils.device_utils import is_corex
+from lightllm.models.qwen2_vl.triton_kernel.rotary_pos_emb import apply_rotary_pos_emb_triton, split_rotary_pad_qkv
 
 # adapted from
 # https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen2_vl/modeling_qwen2_vl.py
@@ -133,6 +135,13 @@ class VisionFlashAttention(nn.Module):
     def __init__(self, dim: int, num_heads: int = 16) -> None:
         super().__init__()
         self.num_heads = num_heads
+        # 视觉进程在构造模型前已经选定后端。
+        self.corex_attention = get_vit_attn_backend() if is_corex() else None
+        self.sdpa_padding = (
+            SdpaVitAttBackend.head_padding(dim // num_heads)
+            if self.corex_attention is SdpaVitAttBackend._vit_att_fwd
+            else None
+        )
         self.qkv = nn.Linear(dim, dim * 3, bias=True)
         self.proj = nn.Linear(dim, dim)
 
@@ -145,13 +154,20 @@ class VisionFlashAttention(nn.Module):
         rotary_sin: torch.Tensor = None,
     ) -> torch.Tensor:
         seq_length = hidden_states.shape[0]
-        q, k, v = self.qkv(hidden_states).reshape(seq_length, 3, self.num_heads, -1).permute(1, 0, 2, 3).unbind(0)
-        q = apply_rotary_pos_emb_triton(q, rotary_cos, rotary_sin)
-        k = apply_rotary_pos_emb_triton(k, rotary_cos, rotary_sin)
+        qkv = self.qkv(hidden_states).reshape(seq_length, 3, self.num_heads, -1)
+        shape = (seq_length, self.num_heads, qkv.size(-1))
+        if self.sdpa_padding is not None and qkv.dtype == torch.bfloat16:
+            q, k, v = split_rotary_pad_qkv(qkv, rotary_cos, rotary_sin, self.sdpa_padding)
+            del qkv
+            attention = SdpaVitAttBackend.forward_prepared
+        else:
+            attention = self.corex_attention or get_vit_attn_backend()
+            q, k, v = qkv.permute(1, 0, 2, 3).unbind(0)
+            q = apply_rotary_pos_emb_triton(q, rotary_cos, rotary_sin)
+            k = apply_rotary_pos_emb_triton(k, rotary_cos, rotary_sin)
 
-        attn_output = g_cache_manager.alloc_tensor(q.shape, q.dtype, device=q.device)
-
-        get_vit_attn_backend()(q, k, v, attn_output, cu_seqlens, max_seqlen)
+        attn_output = g_cache_manager.alloc_tensor(shape, q.dtype, device=q.device)
+        attention(q, k, v, attn_output, cu_seqlens, max_seqlen)
         attn_output = attn_output.reshape(seq_length, -1)
         attn_output = self.proj(attn_output)
         return attn_output

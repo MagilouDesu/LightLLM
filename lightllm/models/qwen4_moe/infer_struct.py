@@ -110,6 +110,8 @@ class QSASelection:
 
 
 class Qwen4MoeInferStateInfo(Qwen35InferStateInfo):
+    linear_att_snapshot = None
+
     # 同一张解码图的行数固定，每行只有一个查询，因此查询长度和累计偏移无需重复拷贝。
     # QSA 的请求分组边界可能变化，由 PackedBatchMetadata 单独更新。
     _decode_graph_skip = Qwen35InferStateInfo._decode_graph_skip | {
@@ -192,6 +194,7 @@ class Qwen4MoeInferStateInfo(Qwen35InferStateInfo):
         if self.prefill_q_lengths is not None and self.platform_backend.name == "corex":
             from lightllm.common.basemodel.triton_kernel.linear_att.fla.ops.index import prepare_chunk_indices
 
+            linear.snapshot = self.linear_att_snapshot
             linear.chunk_indices = prepare_chunk_indices(self.b1_cu_q_seq_len, 64, lengths_cpu=self.prefill_q_lengths)
 
     def init_some_extra_state(self, model, *, kv_only=False):

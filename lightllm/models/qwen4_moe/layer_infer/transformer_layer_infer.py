@@ -5,6 +5,7 @@ from lightllm.common.basemodel.attention.triton.fp import CoreXTritonPrefillAttS
 from lightllm.common.basemodel.moe_route_info_manager import get_moe_capture_callback
 from lightllm.common.basemodel.triton_kernel.fused_moe.softmax_topk import softmax_topk
 from lightllm.common.basemodel.triton_kernel.norm.rmsnorm import grouped_gemma_rmsnorm
+from lightllm.common.quantization.no_quant import CorexGemmNoQuantization
 from lightllm.common.quantization.w8a8 import w8a8CorexQuantizationMethod
 from lightllm.models.qwen3_5.layer_infer.transformer_layer_infer import Qwen35TransformerLayerInfer
 from lightllm.utils.device_utils import is_corex
@@ -40,7 +41,7 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
             )
 
     def _tpsp_reduce(self, input, infer_state):
-        # 只有 MoE 会直接输出三维 TP4 分片。HC 注入可以直接读取分片，无需转回二维。
+        # HC 注入可以直接读取 MoE 输出的三维 TP4 分片。
         ix = infer_state.dist_group.ixformer_reduce
         if ix is not None and ix.should_use(input):
             if input.ndim == 3:
@@ -49,6 +50,22 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
         return super()._tpsp_reduce(input, infer_state)
 
     _reduce_linear_output = _tpsp_reduce
+
+    def _project_and_reduce_o(self, input, projection, infer_state):
+        ix = infer_state.dist_group.ixformer_reduce
+        if (
+            infer_state.is_prefill
+            and isinstance(projection.quant_method, CorexGemmNoQuantization)
+            and input.dtype == torch.bfloat16
+            and ix is not None
+            and ix.feature_shape == (self.embed_dim_,)
+            and ix.should_use(input)
+        ):
+            # 按输出特征分成四组，直接写出归约所需的布局，避免转置后再复制整个投影结果。
+            weight = projection.mm_param.weight.view(4, -1, input.shape[1])
+            packed = torch.bmm(input.expand(4, -1, -1), weight.transpose(1, 2))
+            return ix.all_reduce_packed(packed)
+        return super()._project_and_reduce_o(input, projection, infer_state)
 
     def _moe_ffn_tp(self, input, infer_state, layer_weight):
         if layer_weight.fused_router is None:
@@ -83,7 +100,16 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
         pooled, tail, stride = infer_state.qsa_states[self.layer_num_]
         batch = infer_state.qsa_batch
         # 密集提示和只写 KV 缓存的草稿预填充只需要原始键向量。
-        projected = layer_weight.indexer_qk_proj.mm(hidden, use_custom_tensor_mananger=False)
+        projection = layer_weight.indexer_qk_proj
+        snapshot = infer_state.linear_att_snapshot
+        if snapshot is None:
+            projected = projection.mm(hidden, use_custom_tensor_mananger=False)
+        else:
+            # 索引投影在不同批次下的 BF16 舍入会影响候选排序，保留原分块的矩阵形状。
+            projected = torch.cat([
+                projection.mm(rows, use_custom_tensor_mananger=False)
+                for rows in hidden.tensor_split((snapshot.offset,))
+            ])
         pool_with_ring(
             projected[:, -self.indexer.head_dim :],
             tail,
@@ -148,6 +174,7 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
                 tiled_ranges=selection.tiled_ranges if self.supports_tiled_qsa else (),
                 ordered_kv=ordered_kv,
                 corex_decode=not infer_state.is_prefill and self.indexer.topk is not None,
+                split_at=infer_state.linear_att_snapshot.offset if infer_state.linear_att_snapshot is not None else 0,
             )
         return self._get_o(output, infer_state, layer_weight)
 
@@ -213,6 +240,8 @@ class Qwen4MoeTransformerLayerInfer(Qwen35TransformerLayerInfer):
             gated,
         )
         # 先读完所有历史数据，再更新环形缓冲区。
+        if infer_state.linear_att_snapshot is not None:
+            infer_state.linear_att_snapshot.capture_history(cache, conv_inputs)
         store_ple_history(conv_inputs, metadata, cache)
         return gated
 

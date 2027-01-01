@@ -3,7 +3,8 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+# 尾页的页号和就绪标志来自切片，只做标量读取，无需按地址对齐方式重复编译。
+@triton.jit(do_not_specialize_on_alignment=["pages", "ready"])
 def _copy_page_rows(
     device, host, rows, pages, ready, page_stride, rows_per_page, layer_stride,
     WIDTH: tl.constexpr, BLOCK: tl.constexpr,

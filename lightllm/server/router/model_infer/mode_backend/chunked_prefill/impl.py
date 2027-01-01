@@ -2,6 +2,7 @@ import torch
 import time
 import os
 from typing import List
+from lightllm.common.linear_att_cache_manager.linear_att_buffer_manager import LinearAttSnapshot
 from lightllm.server.router.model_infer.mode_backend.base_backend import ModeBackend
 from lightllm.server.router.model_infer.mode_backend.overlap_events import OverlapEventPack
 from lightllm.server.router.model_infer.infer_batch import InferReq
@@ -83,9 +84,20 @@ class ChunkedPrefillBackend(ModeBackend):
                     recover_paused=self.control_state_machine.try_recover_paused_reqs(),
                 )
 
-                run_way = self.control_state_machine.select_run_way(prefill_reqs=prefill_reqs, decode_reqs=decode_reqs)
+                control = self.control_state_machine
+                run_way = control.select_run_way(prefill_reqs=prefill_reqs, decode_reqs=decode_reqs)
 
                 if run_way.is_prefill():
+                    if (
+                        self.image_prefill_limit
+                        and not control.is_aggressive_schedule
+                        and prefill_reqs[0].multimodal_params["images"]
+                        and any(req.cur_output_len for req in decode_reqs)
+                    ):
+                        # 重叠模式要等下一轮前向提交才发出上一步的文字。先连续解码两步，
+                        # 再放行下一段视觉计算，避免把两段耗时叠在同一个发包间隔。
+                        control.left_decode_num = max(2, control.left_decode_num)
+                        self.defer_vision_steps = 2 if self.support_overlap else 1
                     # 进行一次流同步，保证 _try_read_new_reqs 中的一些算子操作，必然已经完成。
                     # 防止后续的推理流程读取到显存中可能存在错误的数据。
                     g_infer_context.get_overlap_stream().wait_stream(self.backend_runtime.current_stream())
@@ -107,7 +119,9 @@ class ChunkedPrefillBackend(ModeBackend):
                     event_pack.notify_post_handle_and_wait_pre_post_handle()
                     event_pack.notify_forward_and_wait_post_handle()
                     event_pack.notify_pre_post_handle()
-                    time.sleep(self.idle_poll_interval)
+                    # 文本空闲时仍需及时放行下一段视觉计算，避免每层都等待一次空闲休眠。
+                    if self.vision_sync is None or not self.vision_sync.has_work():
+                        time.sleep(self.idle_poll_interval)
                     continue
 
         except BaseException as e:
@@ -124,6 +138,16 @@ class ChunkedPrefillBackend(ModeBackend):
             event_pack.notify_forward_and_wait_post_handle()
             sync_event.synchronize()
 
+    def _forward_prefill(self, model_input, run_reqs):
+        # 图文交错时图片独占本轮预填充，在同一流上分配、填充和转存中间状态。
+        if len(run_reqs) == 1 and run_reqs[0].merge_image_tail:
+            req = run_reqs[0]
+            if req.cur_kv_len < req.linear_att_cache_len < model_input.max_kv_seq_len:
+                model_input.linear_att_snapshot = LinearAttSnapshot(
+                    self.model.req_manager, req.linear_att_cache_len, req.linear_att_cache_len - req.cur_kv_len
+                )
+        return self.model.forward(model_input)
+
     def prefill_normal(
         self,
         event_pack: OverlapEventPack,
@@ -132,7 +156,7 @@ class ChunkedPrefillBackend(ModeBackend):
         # 第一阶段: 模型推理
         model_input, run_reqs = prepare_prefill_inputs(prefill_reqs, is_chuncked_mode=not self.disable_chunked_prefill)
         with self.backend_runtime.stream(g_infer_context.get_overlap_stream()):
-            model_output = self.model.forward(model_input)
+            model_output = self._forward_prefill(model_input, run_reqs)
             self._capture_prompt_logprobs_if_needed(model_input, run_reqs, model_output.prompt_logics)
             (_, next_token_ids_cpu, next_token_logprobs_cpu, next_token_ranks_cpu,) = self._sample_and_scatter_token(
                 logits=model_output.logits,
@@ -144,8 +168,7 @@ class ChunkedPrefillBackend(ModeBackend):
                 mask_func=self.prefill_mask_func,
             )
             g_infer_context.copy_linear_att_state_to_cache_buffer(
-                b_req_idx=model_input.b_req_idx,
-                reqs=run_reqs,
+                b_req_idx=model_input.b_req_idx, reqs=run_reqs, snapshot=model_input.linear_att_snapshot
             )
             sync_event = self.backend_runtime.create_event()
             sync_event.record()
@@ -214,7 +237,7 @@ class ChunkedPrefillBackend(ModeBackend):
     ):
         model_input, run_reqs = prepare_prefill_inputs(prefill_reqs, is_chuncked_mode=not self.disable_chunked_prefill)
         with self.backend_runtime.stream(g_infer_context.get_overlap_stream()):
-            model_output = self.model.forward(model_input)
+            model_output = self._forward_prefill(model_input, run_reqs)
             self._capture_prompt_logprobs_if_needed(model_input, run_reqs, model_output.prompt_logics)
             (
                 next_token_ids,
@@ -238,8 +261,7 @@ class ChunkedPrefillBackend(ModeBackend):
                 target_next_token_ids=next_token_ids,
             )
             g_infer_context.copy_linear_att_state_to_cache_buffer(
-                b_req_idx=model_input.b_req_idx,
-                reqs=run_reqs,
+                b_req_idx=model_input.b_req_idx, reqs=run_reqs, snapshot=model_input.linear_att_snapshot
             )
             sync_event = self.backend_runtime.create_event()
             sync_event.record()

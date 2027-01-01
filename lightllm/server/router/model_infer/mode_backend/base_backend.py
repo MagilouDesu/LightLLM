@@ -10,6 +10,7 @@ from transformers.configuration_utils import PretrainedConfig
 from lightllm.platform import get_backend
 from lightllm.utils.infer_utils import set_random_seed
 from lightllm.utils.device_utils import is_corex, is_maca
+from lightllm.utils.config_utils import QWEN4_MODEL_TYPES
 from lightllm.utils.log_utils import init_logger
 from lightllm.models import get_draft_model_class, get_model
 from lightllm.server.router.model_infer.infer_batch import InferReq, InferReqUpdatePack
@@ -18,6 +19,7 @@ from lightllm.common.basemodel.basemodel import TpPartBaseModel
 from lightllm.common.basemodel.logprobs_manager import PromptLogprobsCaptureManager
 from lightllm.common.basemodel.moe_route_info_manager import MoeRouteInfoManager
 from lightllm.common.req_manager import ReqManagerForMamba
+from lightllm.common.kv_cache_mem_manager.operator.linear_att import CoreXLinearAttMemOperator
 from lightllm.common.linear_att_cache_manager import LinearAttCacheManager
 from lightllm.server.router.dynamic_prompt.linear_att_radix_cache import LinearAttPagedRadixCache
 from lightllm.server.router.dynamic_prompt.radix_cache import RadixCache
@@ -26,6 +28,7 @@ from lightllm.common.basemodel.batch_objs import ModelOutput, ModelInput
 from lightllm.utils.dist_utils import init_distributed_env
 from lightllm.utils.envs_utils import get_page_size, get_unique_server_name
 from lightllm.server.core.objs import ShmReqManager, StartArgs
+from lightllm.server.core.objs.corex_vision_sync import CorexVisionSync
 from lightllm.server.core.objs.io_objs import AbortedReqCmd, StopStrMatchedReqCmd
 from lightllm.server.router.model_infer.infer_batch import g_infer_context
 from lightllm.server.router.model_infer.pin_mem_manager import g_pin_mem_manager
@@ -233,6 +236,36 @@ class ModeBackend:
             self.node_broadcast_group = create_new_group_for_current_node("gloo")
             broadcast_device = "cpu"
         self.node_broadcast_tensor = torch.zeros(1, dtype=torch.int32, device=broadcast_device)
+        self.vision_sync = CorexVisionSync.create(self.args, self.rank_in_node)
+        self.defer_vision_steps = 0
+        # 同一 TP 组的图片分块上限必须一致，不能按本卡是否运行视觉进程决定。
+        self.image_prefill_limit = None
+        self.image_snapshot_budget = None
+        if (
+            is_corex()
+            and model_cfg.get("model_type") in QWEN4_MODEL_TYPES
+            and not self.args.disable_vision
+            and not self.disable_chunked_prefill
+            and not self.args.enable_prefill_decode_mixed
+            and self.run_mode == "normal"
+        ):
+            graph = self.model.prefill_graph
+            if graph is not None:
+                self.image_prefill_limit = min(192, self.chunked_prefill_size, graph.max_handle_token_num)
+            elif self.args.disable_aggressive_schedule:
+                # 无图时按 QSA 稠密前缀切分，避免小块反复下发整网。激进调度无法穿插解码。
+                self.image_prefill_limit = min(self.chunked_prefill_size, self.model.config["indexer_budget"])
+                # 只有单独入批的图片请求可合并。小页边界必须同时对齐 QSA 压缩组。
+                if (
+                    self.is_linear_att_mixed_model
+                    and self.use_dynamic_prompt_cache
+                    and self.args.dp == 1
+                    and self.args.linear_att_hash_page_size % self.model.config["indexer_compress_ratio"] == 0
+                    # 分界前最短只有一个 GDN 块，须能完整截取卷积窗口和所有环形历史。
+                    and self.model.req_manager.linear_config.conv_kernel_size - 1 <= 64
+                    and all(history.size(1) <= 64 for history in self.model.req_manager.prefix_histories)
+                ):
+                    self.image_snapshot_budget = self.model.config["indexer_budget"]
         # 沐曦 PD 上各卡空闲 token 取最小值。非该路径保持 None，调度时直接用本卡数值。
         self._maca_can_alloc_tensor = None
         self._maca_pd_inflight_tensor = None
@@ -297,6 +330,12 @@ class ModeBackend:
 
         if self.args.enable_cpu_cache:
             self.multi_level_cache_module = MultiLevelKvCacheModule(self)
+
+        # 等主模型、草稿模型和 CPU 缓存完成初始化，再预热前缀缓存的拷贝路径。
+        operator = self.model.mem_manager.operator
+        if self.use_dynamic_prompt_cache and isinstance(operator, CoreXLinearAttMemOperator):
+            client = self.multi_level_cache_module.cpu_cache_client if self.args.enable_cpu_cache else None
+            operator.warmup_cache_copy(self.model.req_manager, client)
 
         prof_name = f"lightllm-model_backend-node{self.node_rank}_dev{get_current_device_id()}"
         prof_mode = self.args.enable_profiling
@@ -560,6 +599,11 @@ class ModeBackend:
                 self._read_reqs_buffer_and_init_reqs()
             return
 
+        # 在已有的 CPU 广播前处理同卡图片，避免视觉任务和文本集合通信在同一卡上相互等待。
+        if self.defer_vision_steps:
+            self.defer_vision_steps -= 1
+        elif self.vision_sync is not None:
+            self.vision_sync.run_pending(g_infer_context)
         if self._buffer_ready(self.shm_reqs_io_buffer):
             self._read_reqs_buffer_and_init_reqs()
 
@@ -742,6 +786,8 @@ class ModeBackend:
         pause_max_req_num = 2
         wait_pause_count = 0
         prefill_tokens = 0
+        has_active_decode = None
+        image_admitted = False
 
         can_alloc_token_num = self._maca_pd_sync_can_alloc(g_infer_context.get_can_alloc_token_num())
 
@@ -801,8 +847,34 @@ class ModeBackend:
                 # 在 diverse mode 模式下，prefill 只会使用 master 状态的请求，slave 请求依靠后续
                 # 的推理代码中将master请求的状态复制到slave请求中去， 所以这里 slave 状态的请求，不
                 # 放入到 prefill reqs 队列中，在其他模式下，所有请求都是 master状态，所以也不受影响
-                if req_obj.is_slave_req():
+                if image_admitted or req_obj.is_slave_req():
                     continue
+
+                # 先确定分块再核算 KV 页。文本流输出期间每轮只放行一段图片提示，
+                # 避免多张图片合批阻塞解码。正在输出的请求可能排在图片之后。
+                is_image = self.image_prefill_limit is not None and bool(req_obj.multimodal_params["images"])
+                if is_image:
+                    if has_active_decode is None:
+                        # 暂停和恢复预填充的请求会保留历史输出长度，不能据此判断还在解码。
+                        has_active_decode = any(
+                            req.cur_output_len
+                            and not (req.paused or req.wait_pause or req.filter_mark or req.infer_aborted)
+                            and not req.finish_status.is_finished()
+                            and req.cur_kv_len + 1 == req.get_cur_total_len()
+                            for req in ready_reqs
+                        )
+                    if has_active_decode and prefill_reqs:
+                        continue
+                    req_obj.chunked_prefill_size = (
+                        self.image_prefill_limit if has_active_decode else self.chunked_prefill_size
+                    )
+
+                    req_obj.merge_image_tail = (
+                        has_active_decode
+                        and not req_obj.cur_output_len
+                        and getattr(self, "image_snapshot_budget", None) is not None
+                        and req_obj.cur_kv_len >= self.image_snapshot_budget
+                    )
 
                 token_num = req_obj.prefill_need_token_num(is_chuncked_prefill=not self.disable_chunked_prefill)
                 if prefill_tokens + token_num > self.batch_max_tokens:
@@ -814,6 +886,8 @@ class ModeBackend:
                 if slots <= can_alloc_token_num:
                     prefill_tokens += token_num
                     prefill_reqs.append(req_obj)
+                    # 图片因预算不足或已有文本而跳过时，后续短文本仍可入批。
+                    image_admitted = is_image and has_active_decode
                     can_alloc_token_num -= slots
                 else:
                     if wait_pause_count < pause_max_req_num:

@@ -1,7 +1,7 @@
 from __future__ import annotations
 import math
-import torch
 import numpy as np
+import torch
 from PIL import Image
 from collections import defaultdict
 from typing import List, Optional, Union, Tuple
@@ -23,7 +23,7 @@ from transformers.image_utils import (
 from torchvision.transforms.v2 import functional as F
 
 from lightllm.platform import get_backend
-from lightllm.utils.device_utils import get_target_device
+from lightllm.utils.device_utils import get_target_device, is_corex
 from lightllm.utils.log_utils import init_logger
 
 logger = init_logger(__name__)
@@ -244,8 +244,19 @@ class Qwen2VLImageProcessor(BaseImageProcessorFast):
 
         return images
 
+    @staticmethod
+    def prepare_image(image: Image.Image) -> torch.Tensor:
+        if image.mode != "RGB":
+            image = image.convert("RGB")
+        if is_corex():
+            # 避免 NumPy 为大图副本申请透明大页时触发同步内存整理。
+            pixels = torch.frombuffer(bytearray(image.tobytes()), dtype=torch.uint8).view(image.height, image.width, 3)
+        else:
+            pixels = torch.from_numpy(np.asarray(image, dtype=np.uint8).copy())
+        return pixels.permute(2, 0, 1).contiguous()
+
     @torch.inference_mode()
-    def preprocess(self, image) -> Tuple[torch.Tensor, torch.Tensor]:
+    def preprocess(self, image: Union[Image.Image, torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor]:
         # 共享内存预检查和分词进程只读取配置，实际处理图片时才查询后端和设备。
         device = get_target_device()
         try:
@@ -255,14 +266,34 @@ class Qwen2VLImageProcessor(BaseImageProcessorFast):
             get_backend().runtime.current_stream().synchronize()
             return self._preprocess_bydevice(image, device="cpu")
 
-    def _preprocess_bydevice(self, image, device) -> Tuple[torch.Tensor, torch.Tensor]:
-        if image.mode != "RGB":
-            image = image.convert("RGB")
-        image_arr = np.asarray(image, dtype=np.uint8)
-        # Copy to ensure writable array (avoids PyTorch warning for read-only NumPy arrays)
-        image_data = (
-            torch.from_numpy(image_arr.copy()).permute(2, 0, 1).contiguous().to(device=device, non_blocking=True)
+    def _preprocess_corex_image(self, image: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        # 调用方逐张传入 CHW 图像，无需按形状分组和恢复顺序。
+        patch, merge = self.patch_size, self.merge_size
+        channels, height, width = image.shape
+        pixels = image.unsqueeze(0)
+        if self.do_resize:
+            height, width = smart_resize(
+                height, width, factor=patch * merge, min_pixels=self.min_pixels, max_pixels=self.max_pixels
+            )
+            pixels = self.resize(
+                image=pixels, size=SizeDict(height=height, width=width), interpolation=self.interpolation
+            )
+        pixels = self.rescale_and_normalize(
+            pixels, self.do_rescale, self.rescale_factor, self.do_normalize, self.image_mean, self.image_std
         )
+        grid_h, grid_w = height // patch, width // patch
+        # 静态图在时间维复用同一帧，按合并块、块内位置、通道、时间和像素顺序展开。
+        pixels = pixels.view(channels, grid_h // merge, merge, patch, grid_w // merge, merge, patch)
+        pixels = pixels.permute(1, 4, 2, 5, 0, 3, 6).unsqueeze(5)
+        pixels = pixels.expand(-1, -1, -1, -1, -1, self.temporal_patch_size, -1, -1)
+        return pixels.reshape(grid_h * grid_w, -1), torch.tensor([[1, grid_h, grid_w]])
+
+    def _preprocess_bydevice(self, image, device) -> Tuple[torch.Tensor, torch.Tensor]:
+        if not isinstance(image, torch.Tensor):
+            image = self.prepare_image(image)
+        image_data = image.to(device=device, non_blocking=True)
+        if is_corex() and image_data.ndim == 3:
+            return self._preprocess_corex_image(image_data)
 
         grouped_images, grouped_images_index = group_images_by_shape(
             [image_data], disable_grouping=self.disable_grouping

@@ -175,12 +175,27 @@ class Qwen4MoeTpPartModel(Qwen3_5MOETpPartModel):
 
     def _init_quant(self):
         super()._init_quant()
+        if self.args.hardware_platform != "corex":
+            return
+
+        w8a8 = ("w8a8-vllm", "w8a8")
         # 专家默认使用 BF16，除非通过 --expert_dtype 或分层配置显式指定其他精度。
-        if self.args.hardware_platform == "corex" and self.quant_type in ("w8a8-vllm", "w8a8"):
+        if self.quant_type in w8a8:
             for i in range(self.config["n_layer"]):
                 self.quant_cfg.quant_cfg[i].setdefault("fused_moe", "none")
             methods = {self.quant_cfg.get_quant_type(i, "fused_moe") for i in range(self.config["n_layer"])}
             logger.info(f"Qwen4 CoreX expert quantization methods: {sorted(methods)}")
+
+        # 主模型在线量化时，QSA 输出投影保留 BF16，减少对后续专家路由的扰动。
+        if (
+            self.quant_cfg.quant_type in w8a8
+            and not self.quant_cfg.quantized_weight
+            and not self.is_mtp_draft_model
+            and self.data_type == torch.bfloat16
+        ):
+            interval = self.config["full_attention_interval"]
+            for i in range(interval - 1, self.config["n_layer"], interval):
+                self.quant_cfg.quant_cfg[i].setdefault("o_proj", "none-gemm")
 
     def _filter_hf_weight_keys(self, keys):
         return [name for name in keys if not name.startswith(("mtp.", "model.visual."))]
@@ -228,6 +243,8 @@ class Qwen4MoeTpPartModel(Qwen3_5MOETpPartModel):
                 warmup_split_sparse_prefill(
                     self.target_device, full_layers[0].tp_q_head_num_, self.config["head_dim"],
                     self.config["indexer_budget"], ratio,
+                    page_size=page_size,
+                    request_table=None if self.args.enable_prefill_cudagraph else self.req_manager.req_to_token_indexs,
                 )
 
         if not self.args.disable_dynamic_prompt_cache:

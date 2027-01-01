@@ -31,6 +31,7 @@ def chunk_gated_delta_rule_fwd(
     output_final_state: bool,
     cu_seqlens: torch.LongTensor | None = None,
     state_indices: torch.Tensor | None = None,
+    checkpoint: tuple[int, torch.Tensor] | None = None,
 ):
     g = chunk_local_cumsum(g, chunk_size=64, cu_seqlens=cu_seqlens)
     # obtain WY representation. u is actually the new v.
@@ -51,6 +52,7 @@ def chunk_gated_delta_rule_fwd(
         g=g,
         initial_state=initial_state,
         state_indices=state_indices,
+        checkpoint=checkpoint,
         output_final_state=output_final_state,
         cu_seqlens=cu_seqlens,
         chunk_size=64,
@@ -88,6 +90,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         cu_seqlens: torch.LongTensor | None = None,
         use_qk_l2norm_in_kernel: bool = False,
         state_indices: torch.Tensor | None = None,
+        checkpoint: tuple[int, torch.Tensor] | None = None,
     ):
         if use_qk_l2norm_in_kernel:
             q = l2norm_fwd(q)
@@ -102,6 +105,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             scale=scale,
             initial_state=initial_state,
             state_indices=state_indices,
+            checkpoint=checkpoint,
             output_final_state=output_final_state,
             cu_seqlens=cu_seqlens,
         )
@@ -124,6 +128,7 @@ def chunk_gated_delta_rule(
     head_first: bool = False,
     use_qk_l2norm_in_kernel: bool = False,
     state_indices: torch.Tensor | None = None,
+    checkpoint: tuple[int, torch.Tensor] | None = None,
 ):
     r"""
     Args:
@@ -227,6 +232,7 @@ def chunk_gated_delta_rule(
         cu_seqlens,
         use_qk_l2norm_in_kernel,
         state_indices,
+        checkpoint,
     )
     if head_first:
         o = rearrange(o, "b t h ... -> b h t ...")

@@ -421,6 +421,7 @@ class TpPartBaseModel:
         if model_input.is_prefill:
             infer_state.prefill_request_slices = model_input.prefill_request_slices
             infer_state.prefill_q_lengths = model_input.prefill_q_lengths
+            infer_state.linear_att_snapshot = model_input.linear_att_snapshot
             infer_state.b_ready_cache_len_cpu = model_input.b_ready_cache_len_cpu
             if model_input.b_ready_cache_len is not None:
                 infer_state.b_ready_cache_len = model_input.b_ready_cache_len
@@ -1198,6 +1199,7 @@ class TpPartBaseModel:
                 max_q_seq_len=self.batch_max_tokens,
                 max_kv_seq_len=self.batch_max_tokens,
                 max_cache_len=0,
+                prefill_q_lengths=(total_token_num,),
                 input_ids=dummy_input_ids,
                 mem_indexes=mem_indexes,
                 b_req_idx=b_req_idx,
@@ -1277,6 +1279,8 @@ class TpPartBaseModel:
                     max_q_seq_len=input_len,
                     max_kv_seq_len=input_len,
                     max_cache_len=0,
+                    # 与路由构造的请求一致，让预热覆盖带分块索引的卷积和 GDN。
+                    prefill_q_lengths=(input_len,),
                     input_ids=dummy_input_ids,
                     mem_indexes=mem_indexes,
                     b_req_idx=b_req_idx,
@@ -1343,6 +1347,7 @@ class TpPartBaseModel:
             max_q_seq_len=prefill_input_len,
             max_kv_seq_len=prefill_input_len,
             max_cache_len=0,
+            prefill_q_lengths=(prefill_input_len,),
             input_ids=dummy_input_ids,
             mem_indexes=mem_indexes,
             b_req_idx=b_req_idx,

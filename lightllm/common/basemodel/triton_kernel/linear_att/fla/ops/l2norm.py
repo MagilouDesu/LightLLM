@@ -21,6 +21,42 @@ BT_LIST = [8, 16, 32, 64, 128]
 USE_DEFAULT_FLA_NORM = int(os.getenv("USE_DEFAULT_FLA_NORM", "0"))
 
 
+@triton.jit(do_not_specialize=["T"])
+def _pack_qkv_l2norm_kernel(X, Out, T, H: tl.constexpr, D: tl.constexpr, V: tl.constexpr, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    blocks = tl.cdiv(T * H, BLOCK)
+    width: tl.constexpr = 2 * H * D + V
+    if pid < 2 * blocks:
+        # Q、K 分别按头归一化，沿用 l2norm_fwd_kernel2 的 FP32 归约和舍入。
+        part = pid // blocks
+        rows = (pid % blocks) * BLOCK + tl.arange(0, BLOCK)[:, None]
+        cols = tl.arange(0, D)[None, :]
+        src = (rows // H) * width + (part * H + rows % H) * D + cols
+        x = tl.load(X + src, rows < T * H, other=0.0).to(tl.float32)
+        y = x * tl.rsqrt(tl.sum(x * x, axis=1)[:, None] + 1e-6)
+        tl.store(Out + (part * T * H + rows) * D + cols, y, rows < T * H)
+    else:
+        # V 只搬运，按元素寻址以支持不同的 K、V 头维度。
+        offsets = (pid - 2 * blocks) * BLOCK * D + tl.arange(0, BLOCK * D)
+        v_src = (offsets // V) * width + 2 * H * D + offsets % V
+        v = tl.load(X + v_src, offsets < T * V, other=0.0)
+        tl.store(Out + 2 * T * H * D + offsets, v, offsets < T * V)
+
+
+def pack_qkv_l2norm(mixed_qkv, k_heads, k_dim, v_heads, v_dim):
+    # 卷积回退路径可能返回转置视图，融合内核按连续行寻址。
+    mixed_qkv = mixed_qkv.contiguous()
+    tokens = mixed_qkv.shape[0]
+    k_size = tokens * k_heads * k_dim
+    v_size = tokens * v_heads * v_dim
+    packed = mixed_qkv.new_empty(2 * k_size + v_size)
+    block = 32
+    grid = 2 * triton.cdiv(tokens * k_heads, block) + triton.cdiv(v_size, block * k_dim)
+    _pack_qkv_l2norm_kernel[(grid,)](mixed_qkv, packed, tokens, k_heads, k_dim, v_heads * v_dim, block, num_warps=4)
+    q, k, v = packed.split((k_size, k_size, v_size))
+    return q.view(1, tokens, k_heads, k_dim), k.view(1, tokens, k_heads, k_dim), v.view(1, tokens, v_heads, v_dim)
+
+
 @triton.jit
 def l2norm_fwd_kernel1(
     x,

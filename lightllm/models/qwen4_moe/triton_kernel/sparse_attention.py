@@ -289,7 +289,7 @@ def _split_sparse_prefill(query, key, value, slots, lengths, output, ratio):
         )
 
 
-def warmup_split_sparse_prefill(device, heads=4, dim=256, budget=2048, ratio=4):
+def warmup_split_sparse_prefill(device, heads=4, dim=256, budget=2048, ratio=4, *, page_size=1, request_table=None):
     # 启动预热会走有序首块路径，只有后续分块才会从分页 KV 缓存读取选中的槽位。
     # 单行输入即可生成相同的 JIT 签名。预热时应保持 Q 的步长
     # 与打包的 [Q, K, V, gate] 视图一致。
@@ -298,6 +298,11 @@ def warmup_split_sparse_prefill(device, heads=4, dim=256, budget=2048, ratio=4):
     slots = torch.zeros((1, budget + ratio - 1), device=device, dtype=torch.int32)
     lengths = slots.new_full((1,), budget)
     _split_sparse_prefill(q, kv, kv, slots, lengths, torch.empty_like(q), ratio)
+    if page_size > 1 and request_table is not None:
+        # 短提示在缓存边界切分后，尾块用请求表读取分页 KV。表宽和页大小参与编译。
+        page = q.new_zeros((1, 1, page_size, dim))
+        table = torch.zeros_like(request_table[:1])
+        selected_attention(q, page, page, table, lengths.new_ones((1,)), ratio, request_rows=lengths.new_zeros((1,)))
 
 
 def selected_attention(
@@ -314,7 +319,16 @@ def selected_attention(
     corex_decode=False,
     request_rows=None,
     tiled_ranges=(),
+    split_at=0,
 ):
+    if split_at:
+        # 保持原来两段各自的归约顺序，尤其是短尾块的分段 softmax。
+        return torch.cat([
+            selected_attention(
+                query[part], key, value, slots[part], visible_lengths[part], compress_ratio, full_sparse=full_sparse
+            )
+            for part in (slice(None, split_at), slice(split_at, None))
+        ])
     tokens, heads, dim = query.shape
     group = heads // key.shape[1]
     page = key.shape[2] if key.ndim == 4 else 1
